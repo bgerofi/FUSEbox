@@ -1,14 +1,115 @@
-# libFUSEbox
+# FUSEbox
 
-Standalone Linux sandboxing library and CLI (`fusebox-cli`) built around a
-per-tree FUSE overlay (R1) with Landlock (R2) and seccomp-unotify (R3)
-fallbacks. Pure Python (3.6+, stdlib-only) so it runs both as an installed
-package and as a single self-contained `.pyz` zipapp on remote hosts.
+Unprivileged Linux sandboxing with **real-time, in-place approvals**, provided
+as a pure-Python library (`libFUSEbox` / `import libfusebox`) and standalone
+CLI (`fusebox-cli`).
 
-The library itself is PTY-free and framing-free, exposing a structured
-approval channel (`AskRequest`, `CancelEvent`, `Decision`) designed for easy
-integration into AI agent harnesses. `fusebox-cli` consumes that library API
-directly.
+Static sandboxes force you to predict every writable path, secret read, or
+socket connection before a command starts: missing a path fails the run, while
+broad allowlists over-privilege it. FUSEbox combines a read-only mount
+namespace, an unprivileged FUSE passthrough overlay over gated directories,
+and seccomp user notification so that accesses outside the static policy pause
+transparently in the kernel and ask a human (or host application) for approval
+in real time.
+
+Key properties:
+
+- **Real-time in-place approvals:** When a sandboxed command attempts an
+  undecided write, secret read, socket connection, or execution of a file it
+  just wrote, the calling thread blocks in the kernel while the supervisor
+  asks the user or caller. Approving lets the exact operation proceed without
+  failure, retry, or TOCTOU path races; denying returns `EACCES`. Unanswered
+  prompts fail closed after a configurable timeout (default 30 s).
+- **Out-of-band approval channel:** Approval requests (`AskRequest`) and
+  decisions (`Decision`) travel as JSON lines over a dedicated socket,
+  completely separate from the sandboxed command's stdin/stdout/stderr and
+  terminal, so the sandboxed process cannot spoof or answer its own prompts.
+- **Layered enforcement backends (`--rung`):** Defaults to the FUSE overlay +
+  seccomp backend (`fuse`, automatically using `fusermount3` + `bwrap` on
+  AppArmor userns-restricted distros such as Ubuntu 24.04+), with **Landlock**
+  (`landlock`) and **seccomp-only** (`seccomp`) fallbacks (`--rung auto`
+  probes the host and selects the strongest backend available).
+- **Zero external runtime dependencies:** Pure Python 3.6+ standard library,
+  installable as a standard package or bundled into a deterministic
+  single-file `.pyz` zipapp (`libfusebox.build_pyz()`).
+
+## Architecture and real-time approval flow
+
+```text
++--------------------------------------------------------------------------+
+| CALLER / APPROVER   (fusebox-cli, prompter, or host app via libfusebox)  |
+|  - Starts command with static policy (JSON config + CLI/API options)     |
+|  - Prompts the user (or runs a callback) on an out-of-band channel       |
+|  - Replies live: allow once / path / dir / save / deny (timeout -> deny) |
++--------+----------------------------+-----------------+------------------+
+         | start command              ^ (3) AskRequest  | (4) Decision
+         | (stdio/PTY isolated)       | (JSON line)     | (allow / save /
+         v                            |                 v  deny / timeout)
++--------+----------------------------+-----------------+------------------+
+| SUPERVISOR  (one unprivileged process per command, in host namespaces)   |
+|                                                                          |
+|  +--------------------+   +---------------------+   +-----------------+  |
+|  | FUSE Server        |   | Policy + Broker     |   | Seccomp Notify  |  |
+|  | Serves gated dirs. |<->| Evaluates rules &   |<->| Handler         |  |
+|  | On ASK: parks the  |   | secrets. (2) Sends  |   | Traps exec of   |  |
+|  | op until answered. |   | undecided ops up;   |   | new files,      |  |
+|  | On ALLOW: acts on  |   | merges duplicates & |   | sockets, cross- |  |
+|  | real host files.   |   | caches/saves grants |   | sandbox signals |  |
+|  +---------+----------+   +---------------------+   +--------+--------+  |
+|            | (5) act on host / EACCES     (5) emulate / deny |           |
++------------+-------------------------------------------------+-----------+
+             ^ /dev/fuse fd per gate               listener fd ^
+             | (1) FS op / (5) reply      (1) trap / (5) reply |
+             v                                                 v
+=============+===================== KERNEL ====================+============
+             ^   calling thread stays blocked in kernel        ^
+             |   during (2)-(4): no failure, no retry,         |
+             v   no TOCTOU race on path or arguments           v
++------------+-------------------------------------------------+-----------+
+| SANDBOXED COMMAND  (private user + mount namespace, seccomp filter)      |
+|                                                                          |
+|   /, /usr, /etc, ...    host filesystem, read-only (kernel EROFS floor)  |
+|   ~, cwd, --write dirs  FUSE-gated trees (writes/secrets checked live)   |
+|   /tmp, /var/tmp, ...   native writable scratch dirs; private /dev/pts   |
+|   command & children    seccomp filter (blocks ptrace, io_uring, ...)    |
++--------------------------------------------------------------------------+
+```
+
+How a live approval works end to end:
+
+1. **Intercept in the kernel:** A sandboxed process attempts a gated
+   filesystem operation (creating, modifying, renaming, or unlinking a file
+   under `~` or `cwd`) or a trapped syscall (executing a file written during
+   the run, connecting a socket, signaling outside the sandbox, or reading a
+   protected file). The kernel delivers the request to the supervisor over
+   `/dev/fuse` or the seccomp listener and pauses the calling thread.
+2. **Consult policy and broker:** The FUSE server or seccomp handler checks
+   the shared policy (static rules, saved grants, built-in and `--secret`
+   sensitive paths, write-protected paths, and handoff paths such as git hooks
+   and shell rc files). Clear `allow` or `deny` decisions complete at once; an
+   undecided (`ask`) operation is parked in the supervisor while concurrent
+   requests for the same path are merged.
+3. **Ask out of band:** The broker emits a structured `AskRequest` JSON line
+   over the approval socket (or Unix socket via `--ask unix:PATH`) carrying
+   the operation kind and target path. Because the sandboxed process has no
+   access to this channel, it cannot inject or forge responses.
+4. **Decide in real time:** The human (in `fusebox-cli` or a separate
+   `fusebox-cli prompter` terminal) or an embedding application's `on_ask`
+   callback returns a `Decision`: allow once, allow this path or directory for
+   the run, allow and persist to `--config` (when `--save-config` is set and
+   the path is not a protected secret), or deny. If nobody answers before
+   `--timeout`, the broker denies the request and emits a `CancelEvent`.
+5. **Resume in place:** On approval, the supervisor performs the operation on
+   the real host file (or emulates/continues the syscall) and unparks the
+   kernel request; on denial, it returns `EACCES`. Outside the gated trees and
+   writable scratch directories, the read-only mount namespace enforces
+   `EROFS` directly in the kernel as a hard backstop.
+
+On Linux distributions where AppArmor restricts unprivileged user namespaces
+(such as Ubuntu 24.04+), the FUSE backend automatically uses `fusermount3` to
+mount the gates and `/usr/bin/bwrap` to assemble the read-only mount
+namespace, keeping the exact same supervisor, policy, and real-time approval
+flow.
 
 ## Install
 
@@ -23,7 +124,7 @@ No external dependencies are required.
 
 ## `fusebox-cli`
 
-Run a command inside the R1 FUSE sandbox using a JSON policy config:
+Run a command inside the FUSE sandbox using a JSON policy config:
 
 ```sh
 fusebox-cli --config policy.json -- bash -c 'ls; echo hi > out.txt'
@@ -36,12 +137,13 @@ Common options and subcommands:
   write-protected inside the sandbox).
 - `--save-config` - allow `[s]` (save) answers during interactive approval to
   append durable rules back to `--config` (read-only by default).
-- `--rung {fuse,landlock,seccomp,auto}` - select sandbox rung (default `fuse`
-  unless overridden by `--config`).
+- `--rung {fuse,landlock,seccomp,auto}` - select the enforcement backend
+  (default `fuse`, or `auto` to pick the strongest supported on this host; can
+  also be set in `--config`).
 - `--write PATH` / `--protect-read PATH` / `--read-ok PATH` - extra path rules.
-- `--secret NAME` / `--protect-write PATH` - mark additional home-relative
-  secret directories (e.g. `.myagent`) or write-protected paths that cannot be
-  granted writable via interactive approval.
+- `--secret PATH` / `--protect-write PATH` - mark extra secret paths (relative
+  to `~` or absolute, e.g. `.myagent`) that require approval and cannot be
+  permanently granted, or paths that are always write-denied.
 - `--ask {deny,allow,log,fd:N,unix:PATH}` - handle accesses not covered by
   static rules (for direct `exec` / non-interactive use).
 - `--timeout SECONDS` - auto-deny unanswered prompts after N seconds (default
@@ -111,8 +213,10 @@ hostnames), `saved` (date metadata added when persisted).
 
 ## Python library API
 
-Three integration levels, all PTY-free and defaulting to R1 (`fuse`) plus
-`start_new_session=True` so piped agent harnesses never leak their terminal:
+Three integration levels, all using an out-of-band approval socket (leaving
+child stdio untouched) and defaulting to the `fuse` backend with
+`start_new_session=True` so sandboxed commands stay detached from the caller's
+controlling terminal:
 
 ```python
 import select
@@ -148,7 +252,7 @@ with libfusebox.start(
                     sess.reply(ev.id, Decision.allow_once())
     rc = sess.wait()
 
-# 3. Low-level ExecSession (for custom spawners and PTY harnesses)
+# 3. Low-level ExecSession (for custom spawners and PTY wrappers)
 exec_sess = libfusebox.prepare_exec(
     ["sh", "-c", "echo hi > out.txt"],
     opts=["--rung", "fuse", "--write", "."],
