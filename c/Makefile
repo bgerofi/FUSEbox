@@ -26,7 +26,7 @@ static-arm: $(SRCS) $(HDRS)
 	    -o fusebox-aarch64 $(SRCS) $(LDLIBS)
 
 test: fusebox
-	./tests/smoke.sh ./fusebox
+	FBX_C=$(CURDIR)/fusebox sh tests/cmp.sh
 
 clean:
 	rm -f fusebox fusebox-x86_64 fusebox-aarch64

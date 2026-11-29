@@ -4,7 +4,7 @@
 # tree agree.  Usage: sh c/tests/cmp.sh  (needs python3 and c/fusebox).
 top=$(cd "$(dirname "$0")/../.." && pwd)
 PY="env PYTHONPATH=$top/src python3 -m libfusebox"
-C=$top/c/fusebox
+C=${FBX_C:-$top/c/fusebox}
 T=$(mktemp -d) || exit 1
 trap 'kill $SP 2>/dev/null; rm -rf "$T"' EXIT
 sleep 600 & SP=$!

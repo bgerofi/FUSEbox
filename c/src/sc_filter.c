@@ -122,6 +122,12 @@ static void ins_list(pbuf *p, const char *const *names, int to)
 int sc_build_filter(sc_prog *out, uint32_t action, int trap_exec,
                     int trap_read, int trap_files)
 {
+#ifndef __x86_64__
+    /* The syscall tables are x86_64 numbers; a filter built from them
+       elsewhere would kill the child at its first syscall. */
+    fbx_warn("the seccomp rung supports x86_64 only in this build");
+    return -1;
+#endif
     pbuf P = {0};
     for (int i = 0; i < L_COUNT; i++)
         P.lab[i] = -1;
