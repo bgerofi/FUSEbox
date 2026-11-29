@@ -31,6 +31,9 @@ typedef struct fbx_opts {
     int guard, trap_exec;        /* default on */
     int trap_read, stats, no_view;
     const char *stats_file;
+    const char *mode;            /* emulate|check|allow|none */
+    int threads, verbose, gate_reads;
+    double fresh_since;          /* < 0: unset */
     char **cmd;
     int ncmd;
 } fbx_opts;

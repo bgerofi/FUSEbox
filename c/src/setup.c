@@ -18,6 +18,9 @@ void opts_init(fbx_opts *o)
     o->read_via = "auto";
     o->guard = 1;
     o->trap_exec = 1;
+    o->mode = "emulate";
+    o->threads = 1;
+    o->fresh_since = -1;
 }
 
 void proc_info(int pid, procinfo *pi)
