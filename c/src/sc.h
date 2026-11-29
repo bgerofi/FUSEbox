@@ -79,6 +79,7 @@ typedef struct sc_sup {
     double since;
     dev_t ttys[64];
     int nttys;
+    int (*kernel_ok)(const char *t, int entry);
     diset bound;                 /* socket files bound inside the tree */
     strvec abstract;             /* "<ino> <hex name>" bound inside the tree */
     strvec bugs;
@@ -136,6 +137,7 @@ int sc_entry(sc_req *rq, int pfd, const char *name, char out[PATH_MAX]);
 int sc_check(sc_req *rq, const char *t);
 int sc_check_read(sc_req *rq, const char *t);
 int sc_check_obj(sc_req *rq, int o);
+void sc_kernel(sc_req *rq, const char *t, int entry);
 int sc_entry_op(sc_req *rq, int dirfd, uint64_t addr, int isnew,
                 char name[PATH_MAX]);
 int sc_pin(sc_req *rq, int pfd, const char *name, int follow);
@@ -174,6 +176,7 @@ pid_t sc_start(fbx_opts *o, broker *b, void (*prep)(void *), void *arg,
                pid_t (*launch)(void *, int, const sc_prog *),
                void (*ready)(void *), void *larg);
 int sc_addfd_send(int lfd);
+int sc_own_ttys(dev_t *out, int max);
 int sc_finish(fbx_opts *o, pid_t pid, double t0, const char *rung);
 int sc_run(fbx_opts *o, broker *b);
 

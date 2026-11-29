@@ -27,7 +27,8 @@
 #define SYS_MOUNT_SETATTR_NR 442            /* likewise */
 
 /* Rungs this port implements; auto picks only these. */
-const char *const FBX_IMPLEMENTED[] = {"seccomp", "fuse", NULL};
+const char *const FBX_IMPLEMENTED[] = {"seccomp", "fuse", "landlock",
+                                       NULL};
 
 static char *read_strip(const char *path)
 {

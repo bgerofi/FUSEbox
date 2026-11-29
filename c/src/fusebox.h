@@ -35,6 +35,9 @@ typedef struct fbx_opts {
     int threads, verbose, gate_reads;
     int host_paths;              /* set by the fuse rung */
     const char *r1_launcher;     /* userns|bwrap; NULL: probe it */
+    /* R2 check mode: whether Landlock lets the command do a checked
+     * write itself (entry: it makes, removes or renames t); NULL: yes */
+    int (*kernel_ok)(const char *t, int entry);
     double fresh_since;          /* < 0: unset */
     char **cmd;
     int ncmd;

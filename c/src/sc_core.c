@@ -835,9 +835,21 @@ int sc_check_obj(sc_req *rq, int o)
     char t[PATH_MAX];
     if (sc_realpath(rq, o, t) < 0)
         return -1;
-    if (t[0] == '/')
-        return sc_check(rq, t);
+    if (t[0] == '/') {
+        if (sc_check(rq, t) < 0)
+            return -1;
+        sc_kernel(rq, t, 0);
+    }
     return 0;
+}
+
+/* R2 check mode: CONTINUE only what Landlock will allow; an approved
+ * write outside its grants is done here instead.  entry: the call makes,
+ * removes or renames t itself. */
+void sc_kernel(sc_req *rq, const char *t, int entry)
+{
+    if (SUP.kernel_ok && !SUP.kernel_ok(t, entry))
+        rq->native = 0;
 }
 
 int sc_entry_op(sc_req *rq, int dirfd, uint64_t addr, int isnew,
@@ -854,6 +866,7 @@ int sc_entry_op(sc_req *rq, int dirfd, uint64_t addr, int isnew,
     }
     if (sc_entry(rq, pfd, name, e) < 0 || sc_check(rq, e) < 0)
         return -1;
+    sc_kernel(rq, e, 1);
     return pfd;
 }
 

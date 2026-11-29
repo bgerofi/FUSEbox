@@ -260,6 +260,8 @@ int run_exec_opts(fbx_opts *o)
         rc = sc_run(o, b);
     } else if (strcmp(rung, "fuse") == 0) {
         rc = fuse_run(o, b);
+    } else if (strcmp(rung, "landlock") == 0) {
+        rc = landlock_run(o, b);
     } else {
         fbx_warn("the %s rung is not in the C port yet; nothing ran", rung);
         rc = 126;

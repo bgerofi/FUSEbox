@@ -94,27 +94,34 @@ void sc_spawn(void)
 
 /* ---- supervisor state ---- */
 
-/* The terminals the supervisor itself holds: the descriptor guard lets
- * the sandbox keep using them. */
-static void own_ttys(void)
+/* The terminals the sandbox starts on, which the supervisor itself holds:
+ * its stdio and controlling tty (the descriptor guard lets the sandbox
+ * keep using them; R2 grants them).  Returns how many are in out. */
+int sc_own_ttys(dev_t *out, int max)
 {
-    SUP.nttys = 0;
+    int n = 0;
     for (int fd = 0; fd < 3; fd++) {
         unsigned int d = 0;
-        if (ioctl(fd, TIOCGDEV, &d) == 0 && SUP.nttys < 64)
-            SUP.ttys[SUP.nttys++] = d;
+        if (ioctl(fd, TIOCGDEV, &d) == 0 && n < max)
+            out[n++] = d;
     }
     char buf[1024], *f[8];
     long nr = 0;
     if (sc_stat_fields("/proc/self/stat", f, 8, buf, sizeof buf) > 4)
         nr = strtol(f[4], NULL, 10);
-    if (nr && SUP.nttys < 64) {
+    if (nr && n < max) {
         int seen = 0;
-        for (int i = 0; i < SUP.nttys; i++)
-            seen |= SUP.ttys[i] == (dev_t)nr;
+        for (int i = 0; i < n; i++)
+            seen |= out[i] == (dev_t)nr;
         if (!seen)
-            SUP.ttys[SUP.nttys++] = (dev_t)nr;
+            out[n++] = (dev_t)nr;
     }
+    return n;
+}
+
+static void own_ttys(void)
+{
+    SUP.nttys = sc_own_ttys(SUP.ttys, 64);
 }
 
 static void sup_init(fbx_opts *o, broker *b)
@@ -127,6 +134,7 @@ static void sup_init(fbx_opts *o, broker *b)
     SUP.guard = o->guard;
     SUP.trap_exec = o->trap_exec;
     SUP.host_paths = o->host_paths;
+    SUP.kernel_ok = o->kernel_ok;
     pthread_mutex_init(&SUP.lock, NULL);
     own_ttys();
     struct stat st;

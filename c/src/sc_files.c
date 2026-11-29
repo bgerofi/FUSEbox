@@ -221,6 +221,7 @@ static int open_(sc_req *rq, int dirfd, uint64_t addr, int fl, int mode)
         if (sc_entry(rq, pfd, name, checked) < 0 ||
             sc_check(rq, checked) < 0)
             return -1;
+        sc_kernel(rq, checked, 0);
         if (rq->native)
             return sc_cont_valid(rq);
     }
