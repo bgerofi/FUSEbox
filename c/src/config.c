@@ -106,6 +106,8 @@ static char *validate(jval *d, const char *path)
     return NULL;
 }
 
+static void repr_str(sbuf *b, const char *s);
+
 int config_load(const char *path, int missing_ok, jval **doc, char **err)
 {
     size_t len;
@@ -118,7 +120,14 @@ int config_load(const char *path, int missing_ok, jval **doc, char **err)
             *doc = json_parse("{\"rules\": []}", 13, NULL);
             return 0;
         }
-        *err = xasprintf("%s: %s", path, strerror(errno));
+        {   /* as Python prints the OSError */
+            int e = errno;
+            sbuf b = {0};
+            sb_printf(&b, "%s: [Errno %d] %s: ", path, e, strerror(e));
+            repr_str(&b, path);
+            *err = xstrdup(sb_str(&b));
+            sb_free(&b);
+        }
         return -1;
     }
     d = json_parse(txt, len, &jerr);
@@ -277,3 +286,219 @@ void config_apply(fbx_opts *o, const jval *d)
     o->config_rules = json_get(d, "rules");
 }
 
+
+/* Python repr() of a string: single quotes unless the text holds a ' and
+ * no ", backslash escapes as Python writes them.  Bytes >= 0x80 pass
+ * through (printable non-ASCII, which is what configs hold). */
+static void repr_str(sbuf *b, const char *s)
+{
+    char q = (strchr(s, '\'') && !strchr(s, '"')) ? '"' : '\'';
+    sb_putc(b, q);
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '\\' || c == (unsigned char)q) {
+            sb_putc(b, '\\');
+            sb_putc(b, (char)c);
+        } else if (c == '\n') {
+            sb_puts(b, "\\n");
+        } else if (c == '\r') {
+            sb_puts(b, "\\r");
+        } else if (c == '\t') {
+            sb_puts(b, "\\t");
+        } else if (c < 0x20 || c == 0x7f) {
+            sb_printf(b, "\\x%02x", c);
+        } else {
+            sb_putc(b, (char)c);
+        }
+    }
+    sb_putc(b, q);
+}
+
+/* Python repr() of a float: the shortest digits that read back the same,
+ * fixed notation for exponents -4..15, else d.ddde+XX. */
+static void repr_float(sbuf *b, double x)
+{
+    char buf[64], dig[32];
+    int p, nd = 0, e;
+    char *m;
+    if (x == 0) { sb_puts(b, signbit(x) ? "-0.0" : "0.0"); return; }
+    for (p = 1; p <= 17; p++) {
+        snprintf(buf, sizeof buf, "%.*e", p - 1, x);
+        if (strtod(buf, NULL) == x) break;
+    }
+    m = buf;
+    if (*m == '-') { sb_putc(b, '-'); m++; }
+    for (; *m && *m != 'e'; m++)
+        if (*m != '.') dig[nd++] = *m;
+    while (nd > 1 && dig[nd - 1] == '0') nd--;
+    dig[nd] = 0;
+    e = atoi(m + 1);
+    if (e < -4 || e >= 16) {
+        sb_putc(b, dig[0]);
+        if (nd > 1) { sb_putc(b, '.'); sb_puts(b, dig + 1); }
+        sb_printf(b, "e%c%02d", e < 0 ? '-' : '+', e < 0 ? -e : e);
+    } else if (e < 0) {
+        sb_puts(b, "0.");
+        for (p = -1; p > e; p--) sb_putc(b, '0');
+        sb_puts(b, dig);
+    } else {
+        for (p = 0; p <= e; p++) sb_putc(b, p < nd ? dig[p] : '0');
+        sb_putc(b, '.');
+        sb_puts(b, nd > e + 1 ? dig + e + 1 : "0");
+    }
+}
+
+void py_repr(sbuf *b, const jval *v)
+{
+    size_t i;
+    switch (v->t) {
+    case J_NULL: sb_puts(b, "None"); break;
+    case J_BOOL: sb_puts(b, v->b ? "True" : "False"); break;
+    case J_NUM:
+        if (v->b) repr_float(b, v->num);
+        else sb_printf(b, "%.0f", v->num);
+        break;
+    case J_STR: repr_str(b, v->s); break;
+    case J_ARR:
+        sb_putc(b, '[');
+        for (i = 0; i < v->n; i++) {
+            if (i) sb_puts(b, ", ");
+            py_repr(b, v->v[i]);
+        }
+        sb_putc(b, ']');
+        break;
+    case J_OBJ:
+        sb_putc(b, '{');
+        for (i = 0; i < v->n; i++) {
+            if (i) sb_puts(b, ", ");
+            repr_str(b, v->k[i]);
+            sb_puts(b, ": ");
+            py_repr(b, v->v[i]);
+        }
+        sb_putc(b, '}');
+        break;
+    }
+}
+
+static char *describe_rule(const jval *r)
+{
+    sbuf b = {0};
+    const char *path = json_gets(r, "path"), *saved;
+    const jval *h = json_get(r, "hosts"), *sv = json_get(r, "saved");
+    size_t i;
+    sb_printf(&b, "%s %s ", json_gets(r, "decision"), json_gets(r, "kind"));
+    if (json_getb(r, "sub", 0)) {
+        size_t n = strlen(path);
+        while (n && path[n - 1] == '/') n--;
+        sb_add(&b, path, n);
+        sb_puts(&b, "/ and below");
+    } else {
+        sb_puts(&b, path);
+    }
+    if (h && h->t == J_ARR && h->n) {
+        sb_puts(&b, " on ");
+        for (i = 0; i < h->n; i++) {
+            if (i) sb_puts(&b, ", ");
+            sb_puts(&b, h->v[i]->s);
+        }
+    }
+    saved = json_gets(r, "saved");
+    if (saved && *saved) {
+        sb_printf(&b, " (saved %s)", saved);
+    } else if (sv && sv->t != J_STR && sv->t != J_NULL &&
+               !(sv->t == J_BOOL && !sv->b) &&
+               !(sv->t == J_NUM && sv->num == 0) &&
+               !((sv->t == J_ARR || sv->t == J_OBJ) && !sv->n)) {
+        sb_puts(&b, " (saved ");
+        if (sv->t == J_BOOL) sb_puts(&b, "True");
+        else py_repr(&b, sv);
+        sb_putc(&b, ')');
+    }
+    return sb_take(&b);
+}
+
+static void rules_usage(FILE *f, const char *prog)
+{
+    fprintf(f, "usage: %s [-h] --config CONFIG\n", prog);
+}
+
+/* "--c", "--co", ... "--config": argparse accepts unique prefixes. */
+static int is_prefix(const char *a, const char *full, size_t min)
+{
+    size_t n = strlen(a);
+    return n >= min && n <= strlen(full) && !strncmp(a, full, n);
+}
+
+int cmd_rules(int argc, char **argv, const char *prog)
+{
+    static const char *const PRESETS[] = {
+        "rung", "sockets", "read_via", "timeout", "connect", "write",
+        "secret", "protect_read", "read_ok", "gate", "protect_write",
+        "trap_read", "no_handoff", "no_guard", "no_trap_exec", NULL};
+    const char *cfg = NULL;
+    jval *d = NULL, *rules;
+    char *err = NULL;
+    sbuf pre = {0};
+    int i, any = 0;
+    for (i = 0; i < argc; i++) {
+        const char *a = argv[i], *eq = strchr(a, '=');
+        size_t n = eq ? (size_t)(eq - a) : strlen(a);
+        char opt[16];
+        if (n < sizeof opt) { memcpy(opt, a, n); opt[n] = 0; }
+        else opt[0] = 0;
+        if (!strcmp(a, "-h") || is_prefix(a, "--help", 3)) {
+            rules_usage(stdout, prog);
+            printf("\noptions:\n"
+                   "  -h, --help       show this help message and exit\n"
+                   "  --config CONFIG  JSON config file to validate and "
+                   "print\n");
+            return 0;
+        }
+        if (is_prefix(opt, "--config", 3)) {
+            if (eq) { cfg = eq + 1; continue; }
+            if (i + 1 >= argc || (argv[i + 1][0] == '-' && argv[i + 1][1])) {
+                rules_usage(stderr, prog);
+                fprintf(stderr, "%s: error: argument --config: expected one "
+                        "argument\n", prog);
+                return 2;
+            }
+            cfg = argv[++i];
+            continue;
+        }
+        rules_usage(stderr, prog);
+        fprintf(stderr, "%s: error: unrecognized arguments:", prog);
+        for (; i < argc; i++) fprintf(stderr, " %s", argv[i]);
+        fputc('\n', stderr);
+        return 2;
+    }
+    if (!cfg) {
+        rules_usage(stderr, prog);
+        fprintf(stderr, "%s: error: the following arguments are required: "
+                "--config\n", prog);
+        return 2;
+    }
+    if (config_load(cfg, 0, &d, &err)) {
+        fbx_warn("%s", err);
+        free(err);
+        return 1;
+    }
+    printf("Config: %s\n", cfg);
+    for (i = 0; PRESETS[i]; i++) {
+        const jval *v = json_get(d, PRESETS[i]);
+        if (!v || v->t == J_NULL) continue;
+        sb_printf(&pre, "%s%s=", any++ ? ", " : "", PRESETS[i]);
+        py_repr(&pre, v);
+    }
+    if (any) printf("Presets: %s\n", sb_str(&pre));
+    sb_free(&pre);
+    rules = json_get(d, "rules");
+    printf("Rules (%zu):\n", rules->n);
+    if (!rules->n) printf("  none\n");
+    for (size_t k = 0; k < rules->n; k++) {
+        char *t = describe_rule(rules->v[k]);
+        printf("  %zu. %s\n", k + 1, t);
+        free(t);
+    }
+    json_free(d);
+    return 0;
+}

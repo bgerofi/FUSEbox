@@ -1,13 +1,15 @@
 #!/bin/sh
 # Run the same commands in the Python and in the C libfusebox, in each rung
-# of $RUNGS (default "seccomp fuse"), and check that output, exit status
-# and the resulting file tree agree.  Usage: sh c/tests/cmp.sh  (needs
+# of $RUNGS (default "seccomp fuse"; empty runs none), and check that
+# output, exit status and the resulting file tree agree; then the same for
+# the subcommands besides exec (rules, probe, prompter usage), as
+# libfusebox and as fusebox-cli.  Usage: sh c/tests/cmp.sh  (needs
 # python3 and c/fusebox).  The scratch tree lives under $CMP_TMPDIR
 # (default $HOME): the fuse rung gates HOME but leaves /tmp native.
 top=$(cd "$(dirname "$0")/../.." && pwd)
 PY="env PYTHONPATH=$top/src python3 -m libfusebox"
 C=${FBX_C:-$top/c/fusebox}
-RUNGS=${RUNGS:-"seccomp fuse"}
+RUNGS=${RUNGS-"seccomp fuse"}
 T=$(mktemp -d "${CMP_TMPDIR:-$HOME}/.fusebox-cmp.XXXXXX") || exit 1
 trap 'kill $SP 2>/dev/null; rm -rf "$T"' EXIT
 sleep 600 & SP=$!
@@ -24,15 +26,33 @@ one() {  # one IMPL OPTS... -- CMD...
     (cd "$T/t" && ls -R . && cat no/keep 2>&1)
 }
 
+same() {  # same NAME PY-OUTPUT C-OUTPUT
+    if [ "$2" = "$3" ]; then
+        echo "same: $1"
+    else
+        echo "DIFF: $1"; printf 'py: %s\nc:  %s\n' "$2" "$3"; fail=1
+    fi
+}
+
 check() {  # check NAME OPTS... -- CMD...
     name=$rung/$1; shift
     a=$(one py "$@" | sed 's/[0-9]\{4,\}/N/g')
     b=$(one c "$@" | sed 's/[0-9]\{4,\}/N/g')
-    if [ "$a" = "$b" ]; then
-        echo "same: $name"
-    else
-        echo "DIFF: $name"; printf 'py: %s\nc:  %s\n' "$a" "$b"; fail=1
-    fi
+    same "$name" "$a" "$b"
+}
+
+pycli() {
+    PYTHONPATH=$top/src python3 -c 'import sys
+from libfusebox.cli import main
+sys.exit(main(sys.argv[1:]))' "$@"
+}
+
+sub() {  # sub NAME ARGS...: a subcommand, as libfusebox and fusebox-cli
+    n=$1; shift
+    same "pkg/$n" "$(cd "$T" && $PY "$@" 2>&1; echo "rc=$?")" \
+        "$(cd "$T" && $C "$@" 2>&1; echo "rc=$?")"
+    same "cli/$n" "$(cd "$T" && pycli "$@" 2>&1; echo "rc=$?")" \
+        "$(cd "$T" && "$T/fusebox-cli" "$@" 2>&1; echo "rc=$?")"
 }
 
 W="--write $T/t/ok"
@@ -71,5 +91,45 @@ check rename-dir $W -- sh -c 'mkdir ok/d no/d; mv ok/d no/e; mv no ok/;
 check big $W -- sh -c 'dd if=/dev/zero of=ok/z bs=1M count=4 status=none
     && cp ok/z ok/y && cmp ok/z ok/y && wc -c < ok/y'
 done
+
+ln -s "$C" "$T/fusebox-cli"
+cat > "$T/full.json" <<'EOF'
+{"rung": "fuse", "sockets": "ask", "read_via": "auto", "timeout": 2.5,
+ "connect": "@/tmp/x", "write": ["/tmp/a", "~/it's", "/t/\u00e9t\u00e9"],
+ "secret": ["say \"hi\"", "both ' \""], "protect_read": ["/p\\q", "t\tb"],
+ "read_ok": [], "gate": null, "trap_read": true, "no_handoff": false,
+ "no_trap_exec": null, "other": 1,
+ "rules": [
+  {"kind": "write", "path": "/a/b//", "sub": true, "decision": "allow"},
+  {"kind": "read", "path": "~/x", "decision": "deny",
+   "hosts": ["h1", "h2"], "saved": "2026-11-29"},
+  {"kind": "connect", "path": "@abs", "decision": "ask", "sub": false},
+  {"kind": "exec", "path": "/usr/bin/\u00e9", "decision": "allow",
+   "hosts": []}]}
+EOF
+echo '{}' > "$T/empty.json"
+echo '{"rung": "x"}' > "$T/bad.json"
+echo '{"rules": [{"kind": "read"}]}' > "$T/badrule.json"
+sub rules-full rules --config full.json
+sub rules-empty rules --config=empty.json
+sub rules-bad rules --conf bad.json
+sub rules-badrule rules --config badrule.json
+sub rules-missing rules --config nonexistent.json
+sub rules-noarg rules
+sub rules-novalue rules --config
+sub rules-extra rules --config full.json extra
+sub rules-help rules -h
+for t in 30 2.5 0.1 1e-05 0.0001 1e16 1e15 100.0 1e300 123456789.125 \
+        0 0.0 1.5e-7; do
+    echo "{\"timeout\": $t}" > "$T/t.json"
+    sub "rules-timeout-$t" rules --config t.json
+done
+sub probe probe
+sub probe-json probe --json
+sub probe-help probe -h
+sub probe-extra probe --bogus
+sub prompter-noarg prompter
+sub prompter-help prompter --help
+sub prompter-extra prompter a b
 [ $fail = 0 ] && echo "all same" || echo "SOME DIFFER"
 exit $fail

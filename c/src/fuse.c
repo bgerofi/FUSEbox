@@ -31,6 +31,7 @@
 
 #include "fusebox.h"
 #include "sc.h"
+#include "bwrap.h"
 
 #define LINGER 10                /* s a gate may outlive the command */
 #define MAX_WRITE (1 << 20)
@@ -276,6 +277,8 @@ typedef struct server {
     pthread_mutex_t alock;       /* answers, dead */
     answer *ahead, **atail;
     int dead, status_set;
+    bw_launch *bw;               /* gates mounted from the host (bwrap) */
+    int outsiders;
 } server;
 
 static const char *const OPN[] = {
@@ -1292,10 +1295,54 @@ static void park(server *s, char *key, gate *g,
                  const struct fuse_in_header *h, const unsigned char *b,
                  size_t n);
 
+/* Ops on a file already open, and the ones the kernel sends of its own:
+ * the caller check covers how a file is reached, not every use of it
+ * (fuse.py NO_CALLER_CHECK). */
+static int no_caller_check(uint32_t op)
+{
+    switch (op) {
+    case FUSE_FORGET: case FUSE_BATCH_FORGET: case FUSE_INTERRUPT:
+    case FUSE_INIT: case FUSE_DESTROY: case FUSE_READ: case FUSE_WRITE:
+    case FUSE_RELEASE: case FUSE_RELEASEDIR: case FUSE_FLUSH:
+    case FUSE_FSYNC: case FUSE_FSYNCDIR: case FUSE_READDIR:
+    case FUSE_READDIRPLUS: case FUSE_GETLK: case FUSE_SETLK:
+    case FUSE_SETLKW: case FUSE_LSEEK: case FUSE_POLL: case FUSE_IOCTL:
+    case FUSE_FALLOCATE: case FUSE_COPY_FILE_RANGE:
+        return 1;
+    }
+    return 0;
+}
+
+/* Whether pid runs in the sandbox's mount namespace.  A gate mounted
+ * from the host admits any process of this user (one could reach it
+ * under /proc/PID/root); the caller waits in this request, so its pid
+ * cannot be reused meanwhile. */
+static int insider(server *s, uint32_t pid)
+{
+    dev_t dev;
+    ino_t ino;
+    if (!bw_ns(s->bw, &dev, &ino) || (int32_t)pid <= 0)
+        return 0;
+    char p[48];
+    struct stat st;
+    snprintf(p, sizeof p, "/proc/%u/ns/mnt", pid);
+    if (stat(p, &st) != 0)
+        return 0;
+    return st.st_dev == dev && st.st_ino == ino;
+}
+
 static void handle(gate *g, const struct fuse_in_header *h,
                    const unsigned char *b, size_t n)
 {
     server *s = g->srv;
+    if (s->bw && !no_caller_check(h->opcode) && !insider(s, h->pid)) {
+        s->outsiders++;
+        if (!s->o->quiet)
+            flog("REFUSE %s by pid %u: not in the sandbox",
+                 opname(h->opcode), h->pid);
+        gate_err(g, h->unique, EACCES);
+        return;
+    }
     opfn fn = op_of(h->opcode);
     if (!fn) {
         gate_err(g, h->unique, ENOSYS);
@@ -1647,16 +1694,21 @@ static void srv_loop(server *s, int sig_r)
     free(gi);
 }
 
-typedef struct srvarg { server *s; int src, sig_r; } srvarg;
+typedef struct srvarg { server *s; int src, sig_r; int *fds; } srvarg;
 
-/* Takes one /dev/fuse fd per gate from the child, then serves them. */
+/* Takes one /dev/fuse fd per gate from the child (or as mounted on the
+ * host, fds), then serves them. */
 static void *serve_main(void *arg)
 {
     srvarg *a = arg;
     server *s = a->s;
     int nf = (int)s->o->fuse.n, got = 0;
     int *fds = xcalloc((size_t)nf, sizeof *fds);
-    while (got < nf) {
+    if (a->fds) {
+        memcpy(fds, a->fds, (size_t)nf * sizeof *fds);
+        got = nf;
+    }
+    while (!a->fds && got < nf) {
         char c;
         struct iovec iov;
         union {
@@ -1682,7 +1734,8 @@ static void *serve_main(void *arg)
             && got < nf)
             memcpy(&fds[got++], CMSG_DATA(ch), sizeof(int));
     }
-    close(a->src);
+    if (!a->fds)
+        close(a->src);
     if (got != nf) {
         for (int i = 0; i < got; i++)
             close(fds[i]);
@@ -2337,33 +2390,6 @@ static void prep(void *arg)
 
 /* ---- entry points ---- */
 
-const char *fuse_unusable(void)
-{
-    static char why[192];
-    if (access("/dev/fuse", R_OK | W_OK) != 0)
-        return "user namespace: no /dev/fuse; bwrap: not in the C port";
-    fflush(NULL);
-    pid_t pid = fork();
-    if (pid < 0) {
-        snprintf(why, sizeof why, "fork: %s", strerror(errno));
-        return why;
-    }
-    if (pid == 0) {
-        if (unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0)
-            _exit(0);
-        _exit(errno > 0 && errno < 256 ? errno : 255);
-    }
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
-        ;
-    if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
-        return NULL;
-    int e = WIFEXITED(st) ? WEXITSTATUS(st) : 0;
-    snprintf(why, sizeof why, "user namespace: %s; bwrap: not in the C "
-             "port", e && e < 255 ? strerror(e) : "unshare failed");
-    return why;
-}
-
 int fuse_run(fbx_opts *opts, broker *b)
 {
     view *o = xcalloc(1, sizeof *o);
@@ -2372,10 +2398,14 @@ int fuse_run(fbx_opts *opts, broker *b)
         fbx_warn("R1: no writable directory to gate; nothing ran");
         return 126;
     }
-    const char *why = fuse_unusable();
-    if (why) {
-        fbx_warn("R1 cannot build its view here (%s); nothing ran", why);
-        return 126;
+    const char *launcher = opts->r1_launcher;
+    if (!launcher) {
+        char why[1024];
+        launcher = r1_launcher(NULL, why, sizeof why);
+        if (!launcher) {
+            fbx_warn("R1 cannot build its view here (%s); nothing ran", why);
+            return 126;
+        }
     }
     const char *via = r1_read_via(opts, &o->fuse);
     o->private_pts = opts->guard;
@@ -2386,7 +2416,7 @@ int fuse_run(fbx_opts *opts, broker *b)
     o->argv0 = opts->cmd[0];
     if (!o->quiet) {
         sbuf gs = {0}, ns = {0};
-        flog("view built by userns; reads gated by: %s", via);
+        flog("view built by %s; reads gated by: %s", launcher, via);
         for (size_t i = 0; i < o->fuse.n; i++) {
             if (i)
                 sb_puts(&gs, ", ");
@@ -2407,17 +2437,46 @@ int fuse_run(fbx_opts *opts, broker *b)
     if (opts->fresh_since < 0)
         opts->fresh_since = now_wall();
     mode_t old = umask(0);
-    int sv[2], sig[2], ap[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0 ||
-        pipe2(sig, O_NONBLOCK | O_CLOEXEC) != 0 ||
+    bw_launch *bw = NULL;
+    strvec ssh = {0};            /* bw keeps a pointer: lives to bw_close */
+    int *gfds = NULL;
+    int sv[2] = {-1, -1}, sig[2], ap[2];
+    if (!strcmp(launcher, "bwrap")) {
+        for (int i = 0; i < o->nssh; i++)
+            sv_push(&ssh, o->ssh[i].dst);
+        bw = bw_new(opts->cmd, old, &o->fuse, &o->natives, o->private_pts,
+                    &ssh);
+        gfds = xcalloc(o->fuse.n, sizeof *gfds);
+        char err[1024];
+        if (bw_mount_gates(bw, gfds, err, sizeof err) != 0) {
+            umask(old);
+            fbx_warn("R1: cannot mount the gates (%s); nothing ran", err);
+            bw_close(bw);
+            return 126;
+        }
+    } else if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+        fbx_warn("R1: %s; nothing ran", strerror(errno));
+        umask(old);
+        return 126;
+    }
+    if (pipe2(sig, O_NONBLOCK | O_CLOEXEC) != 0 ||
         pipe2(ap, O_NONBLOCK | O_CLOEXEC) != 0) {
         fbx_warn("R1: %s; nothing ran", strerror(errno));
+        if (bw) {
+            for (size_t i = 0; i < o->fuse.n; i++)
+                close(gfds[i]);
+            bw_close(bw);
+        } else {
+            close(sv[0]);
+            close(sv[1]);
+        }
         umask(old);
         return 126;
     }
     server *s = xcalloc(1, sizeof *s);
     s->o = o;
     s->b = b;
+    s->bw = bw;
     s->ans_r = ap[0];
     s->ans_w = ap[1];
     s->atail = &s->ahead;
@@ -2426,26 +2485,41 @@ int fuse_run(fbx_opts *opts, broker *b)
     sa->s = s;
     sa->src = sv[0];
     sa->sig_r = sig[0];
+    sa->fds = gfds;
     pthread_t th;
     if (pthread_create(&th, NULL, serve_main, sa) != 0) {
         fbx_warn("R1: cannot start the server thread; nothing ran");
+        if (bw) {
+            for (size_t i = 0; i < o->fuse.n; i++)
+                close(gfds[i]);
+            bw_close(bw);
+        }
         umask(old);
         return 126;
     }
-    prep_arg pa;
-    pa.o = o;
-    pa.src = sv[0];
-    pa.fb = sv[1];
-    pa.old = old;
     double t0;
-    pid_t pid = sc_start(opts, b, prep, &pa, 0, &t0);
-    close(sv[1]);
+    pid_t pid;
+    if (bw) {
+        pid = sc_start(opts, b, NULL, NULL, 0, &t0, bw_spawn, bw_release, bw);
+    } else {
+        prep_arg pa;
+        pa.o = o;
+        pa.src = sv[0];
+        pa.fb = sv[1];
+        pa.old = old;
+        pid = sc_start(opts, b, prep, &pa, 0, &t0, NULL, NULL, NULL);
+        close(sv[1]);
+    }
     int code;
     if (pid < 0) {
         fbx_warn("sandbox setup failed; nothing ran");
         code = 126;
     } else
         code = sc_finish(opts, pid, t0, "fuse");
+    /* The server stays: a caller check waits on bw_ns, so bw outlives it
+     * (bw_close only takes down what the host still has mounted). */
+    if (bw)
+        bw_release(bw);
     __atomic_store_n(&s->status_set, 1, __ATOMIC_RELEASE);
     if (write(sig[1], "x", 1) < 0) {
         /* the loop polls with a timeout once the status is set */
@@ -2453,12 +2527,19 @@ int fuse_run(fbx_opts *opts, broker *b)
     pthread_join(th, NULL);
     if (s->started && opts->verbose)
         flog("ops %ld, questions %ld, lost %ld, eintr %ld, outsiders %d",
-             s->ops, s->questions, s->lost, s->eintr, 0);
+             s->ops, s->questions, s->lost, s->eintr, s->outsiders);
     /* Late answers (broker_close settles what is still open) go nowhere;
      * the server and its pipe stay for them. */
     pthread_mutex_lock(&s->alock);
     s->dead = 1;
     pthread_mutex_unlock(&s->alock);
+    if (bw) {
+        bw_close(bw);
+        s->bw = NULL;
+    }
+    sv_free(&ssh);
+    free(gfds);
     umask(old);
     return code;
 }
+

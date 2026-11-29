@@ -382,6 +382,7 @@ static jval *jparse(jctx *c)
         tmp[n] = 0;
         j = jnew(J_NUM);
         j->num = strtod(tmp, NULL);
+        j->b = strpbrk(tmp, ".eE") != NULL;     /* a float, to Python */
         return j;
     }
     c->err = "unexpected character";

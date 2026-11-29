@@ -34,6 +34,7 @@ typedef struct fbx_opts {
     const char *mode;            /* emulate|check|allow|none */
     int threads, verbose, gate_reads;
     int host_paths;              /* set by the fuse rung */
+    const char *r1_launcher;     /* userns|bwrap; NULL: probe it */
     double fresh_since;          /* < 0: unset */
     char **cmd;
     int ncmd;
@@ -58,7 +59,53 @@ void config_apply(fbx_opts *o, const jval *doc);
 
 /* fuse.c: the fuse rung (R1). */
 int fuse_run(fbx_opts *o, broker *b);
-/* NULL when R1 can start here, else why not. */
-const char *fuse_unusable(void);
+
+/* landlock.c: the landlock rung (R2). */
+int landlock_run(fbx_opts *o, broker *b);
+
+/* probe.c: what this host supports (caps.py). */
+typedef struct probe_info {
+    char kernel[128];
+    int seccomp_user_notif, addfd_send, landlock_abi, mount_setattr;
+    int dev_fuse;
+    const char *userns, *userns_fuse;
+    /* malloc'd; NULL where the file is missing */
+    char *fusermount, *apparmor_restrict_userns, *max_user_namespaces;
+    char *io_uring_disabled, *bwrap;
+    strvec rungs;                /* supported, strongest first */
+} probe_info;
+extern const char *const FBX_IMPLEMENTED[];
+int probe_seccomp_user_notif(void);
+int probe_addfd_send(void);
+int probe_landlock_abi(void);
+const char *probe_userns(int want_fuse);
+const char *r1_launcher(const probe_info *pi, char *why, size_t n);
+void probe_run(probe_info *pi);
+void probe_free(probe_info *pi);
+const char *probe_pick(const probe_info *pi);
+int cmd_probe(int argc, char **argv, const char *prog);
+
+/* bwrap.c: R1 through the system's bubblewrap. */
+char *bwrap_check(void);
+int cmd_stub(int argc, char **argv);
+
+/* The other subcommands: rules (config.c), prompter (prompt.c), and the
+ * terminal side of run (run.c), which starts "exec --ask fd:N" with
+ * head (the options as given) and prompts on the terminal. */
+int cmd_rules(int argc, char **argv, const char *prog);
+int cmd_prompter(int argc, char **argv);
+char *format_request(const jval *q);
+/* {decision, scope, what} for a prompt key (y f d s n x), else NULL */
+const char *const *prompt_key(int ch);
+/* "{"t": "answer", ...}\n" for question q answered with prompt key k */
+char *prompt_answer(const jval *q, const char *const *k);
+/* JSON values equal as written (ids of questions; NULL is null) */
+int json_same(const jval *a, const jval *b);
+/* Python repr() of a JSON value (config.c) */
+void py_repr(sbuf *b, const jval *v);
+int run_inner_pty(fbx_opts *o, char *const *head, int nhead);
+int run_dev_tty(fbx_opts *o, char *const *head, int nhead, int tty_fd);
+extern const char *fbx_argv0;
+int run_exec_opts(fbx_opts *o);
 
 #endif

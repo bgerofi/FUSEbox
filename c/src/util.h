@@ -49,7 +49,7 @@ typedef enum { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ } jtype;
 typedef struct jval jval;
 struct jval {
     jtype t;
-    int b;
+    int b;            /* J_BOOL; J_NUM: written with . or e (a float) */
     double num;
     char *s;          /* J_STR */
     size_t n;         /* items in v (and k for objects) */

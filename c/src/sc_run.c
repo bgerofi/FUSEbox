@@ -153,7 +153,7 @@ static void sup_init(fbx_opts *o, broker *b)
 /* Whether the kernel can answer a call with an fd in one step
  * (SECCOMP_ADDFD_FLAG_SEND): a bogus request fails with EINVAL only
  * where the flag is unknown. */
-static int addfd_send(int lfd)
+int sc_addfd_send(int lfd)
 {
     if (getenv("LVSB_NO_ADDFD_SEND"))
         return 0;
@@ -166,21 +166,57 @@ static int addfd_send(int lfd)
     return errno != EINVAL;
 }
 
+/* A read that also takes the writer's pid from its credentials
+ * (SO_PASSCRED), when one came with it. */
+static ssize_t read_cred(int sock, char *buf, size_t n, pid_t *pid)
+{
+    union {
+        struct cmsghdr h;
+        char b[CMSG_SPACE(sizeof(struct ucred))];
+    } u;
+    struct iovec iov;
+    struct msghdr m;
+    iov.iov_base = buf;
+    iov.iov_len = n;
+    memset(&m, 0, sizeof m);
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    m.msg_control = u.b;
+    m.msg_controllen = sizeof u.b;
+    ssize_t r = recvmsg(sock, &m, 0);
+    struct cmsghdr *c = r > 0 ? CMSG_FIRSTHDR(&m) : NULL;
+    if (c && c->cmsg_level == SOL_SOCKET
+        && c->cmsg_type == SCM_CREDENTIALS) {
+        struct ucred uc;
+        memcpy(&uc, CMSG_DATA(c), sizeof uc);
+        *pid = uc.pid;
+    }
+    return r;
+}
+
 /* The child's listener fd, copied out of it with pidfd_getfd once it has
  * written the number; "K" lets the child go on.  -2: check refused it
- * and the child was killed. */
-static int take_fd(int sock, pid_t pid, int (*check)(int))
+ * and the child was killed.  pid 0: the writer is not our child (bwrap's
+ * stub) and the socket's credentials name it.  ready runs after the
+ * check, before the child goes on. */
+static int take_fd(int sock, pid_t pid, int (*check)(int),
+                   void (*ready)(void *), void *rarg)
 {
     int num = -1;
     size_t got = 0;
     while (got < sizeof num) {
-        ssize_t r = read(sock, (char *)&num + got, sizeof num - got);
+        ssize_t r = pid > 0
+                    ? read(sock, (char *)&num + got, sizeof num - got)
+                    : read_cred(sock, (char *)&num + got, sizeof num - got,
+                                &pid);
         if (r < 0 && errno == EINTR)
             continue;
         if (r <= 0)
             return -1;
         got += (size_t)r;
     }
+    if (pid <= 0)
+        return -1;
     int p = (int)syscall(SYS_pidfd_open, pid, 0);
     if (p < 0)
         return -1;
@@ -195,6 +231,8 @@ static int take_fd(int sock, pid_t pid, int (*check)(int))
         kill(pid, SIGKILL);
         return -1;
     }
+    if (ready)
+        ready(rarg);
     if (write(sock, "K", 1) != 1)
         fbx_dbg("cannot release the child: %s", strerror(errno));
     return fd;
@@ -242,9 +280,14 @@ static void child(int sock, int other, const sc_prog *prog, char **argv,
 
 /* Starts the command under the filter and the workers answering it.
  * prep runs in the child before the filter (the fuse rung's mounts).
- * Returns the child's pid, or -1 when nothing runs. */
+ * launch, when given, starts the command another way (R1 through bwrap,
+ * whose stub does what child does) and returns the pid to reap; ready
+ * runs once the listener is ours, before the command does.  Both get
+ * larg.  Returns the pid to reap, or -1 when nothing runs. */
 pid_t sc_start(fbx_opts *o, broker *b, void (*prep)(void *), void *arg,
-               int trap_files, double *t0)
+               int trap_files, double *t0,
+               pid_t (*launch)(void *, int, const sc_prog *),
+               void (*ready)(void *), void *larg)
 {
     sup_init(o, b);
     sc_prog prog = {0};
@@ -269,12 +312,21 @@ pid_t sc_start(fbx_opts *o, broker *b, void (*prep)(void *), void *arg,
     }
     *t0 = now_wall();
     fflush(NULL);
-    pid_t pid = fork();
-    if (pid == 0)
-        child(sv[1], sv[0], pp, o->cmd, prep, arg);
+    pid_t pid, stub;
+    if (launch) {
+        int one = 1;
+        setsockopt(sv[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof one);
+        pid = launch(larg, sv[1], pp);
+        stub = 0;
+    } else {
+        pid = stub = fork();
+        if (pid == 0)
+            child(sv[1], sv[0], pp, o->cmd, prep, arg);
+        if (pid < 0)
+            fbx_warn("fork: %s", strerror(errno));
+    }
     close(sv[1]);
     if (pid < 0) {
-        fbx_warn("fork: %s", strerror(errno));
         close(sv[0]);
         free(prog.insns);
         return -1;
@@ -284,7 +336,8 @@ pid_t sc_start(fbx_opts *o, broker *b, void (*prep)(void *), void *arg,
     if (pp) {
         int emulate = strcmp(o->mode, "emulate") == 0
                       && (trap_files || o->trap_read);
-        SUP.lfd = take_fd(sv[0], pid, emulate ? addfd_send : NULL);
+        SUP.lfd = take_fd(sv[0], stub, emulate ? sc_addfd_send : NULL,
+                          ready, larg);
         if (SUP.lfd == -2)
             fbx_warn("this kernel cannot answer a call with an fd in one "
                      "step (SECCOMP_ADDFD_FLAG_SEND, Linux 5.14+), which %s "
@@ -448,7 +501,7 @@ int sc_finish(fbx_opts *o, pid_t pid, double t0, const char *rung)
 int sc_run(fbx_opts *o, broker *b)
 {
     double t0;
-    pid_t pid = sc_start(o, b, NULL, NULL, 1, &t0);
+    pid_t pid = sc_start(o, b, NULL, NULL, 1, &t0, NULL, NULL, NULL);
     if (pid < 0) {
         fbx_warn("sandbox setup failed; nothing ran");
         return 126;

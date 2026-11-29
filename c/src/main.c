@@ -1,24 +1,66 @@
-/* libfusebox, the C port: "exec" runs a command in the sandbox.  The
- * options and their meaning follow cli.py (main_package, exec_parser and
- * run_exec_opts); the fuse (R1, user namespace only) and seccomp rungs
- * are ported. */
+/* libfusebox, the C port: one command line for both of Python's entry
+ * points, cli.main_package ("libfusebox exec|run|probe|prompter|rules")
+ * and, when called as fusebox-cli, cli.main (R1 by default, and the
+ * direct form "fusebox-cli [options] -- CMD").  Options and their
+ * meaning follow cli.py (exec_parser, run_exec_opts, _run_interactive). */
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "fusebox.h"
 #include "sc.h"
 
 static const char PKG_USAGE[] =
-    "usage: libfusebox {exec,run,probe,prompter,rules} ...\n"
-    "  exec [options] [--] CMD [ARG...]   run CMD in the sandbox\n"
-    "(C port " FBX_VERSION ": exec with the fuse and seccomp rungs)\n";
+    "libfusebox: run one command with file writes and fresh execs gated.\n"
+    "\n"
+    "  libfusebox exec  [options] -- CMD ...   questions go to --ask (deny, "
+    "allow,\n"
+    "                                          log, or fd:R[,W] JSON lines)\n"
+    "  libfusebox run   [options] -- CMD ...   same, asking on this "
+    "terminal\n"
+    "  libfusebox prompter SOCK                answer questions sent by\n"
+    "                                          exec --ask unix:SOCK on this "
+    "tty\n"
+    "  libfusebox probe [--json]               what this host supports\n"
+    "  libfusebox rules --config FILE          validate and print a JSON "
+    "config\n"
+    "\n"
+    "Exit status is the command's, 126 when the sandbox could not be set "
+    "up and\n"
+    "nothing ran, 2 for a usage error.\n";
 
-static const char EXEC_HELP[] =
-    "usage: libfusebox exec [options] [--] CMD [ARG...]\n"
+static const char CLI_USAGE[] =
+    "Usage:\n"
+    "  fusebox-cli [--config FILE] [options] -- CMD ...\n"
+    "                                    run CMD in the R1 FUSEbox sandbox\n"
+    "                                    (prompts on the terminal when "
+    "interactive,\n"
+    "                                    else fails closed unless --ask is "
+    "set)\n"
+    "  fusebox-cli run  [options] -- CMD ...\n"
+    "                                    run CMD with interactive terminal "
+    "prompts\n"
+    "  fusebox-cli exec [options] -- CMD ...\n"
+    "                                    run the supervisor directly (--ask "
+    "controls\n"
+    "                                    answers: deny, allow, log, fd:N, "
+    "unix:SOCK)\n"
+    "  fusebox-cli probe [--json]        show what this host supports\n"
+    "  fusebox-cli prompter SOCK         answer questions sent by --ask "
+    "unix:SOCK\n"
+    "  fusebox-cli rules --config FILE   validate and print a JSON config "
+    "file\n"
+    "\n"
+    "Pass -h / --help with any form to list all options.\n"
+    "Exit status is CMD's, 126 when setup fails (nothing ran), 2 for usage "
+    "errors.\n";
+
+static const char EXEC_OPTS[] =
     "policy:\n"
     "  --config FILE  --save-config  --write DIR  --protect-write PATH\n"
     "  --secret PATH  --protect-read PATH  --read-ok PATH  --connect ADDR\n"
@@ -30,7 +72,15 @@ static const char EXEC_HELP[] =
     "  --no-trap-exec  --threads N  --fresh-since T  -v/--verbose\n"
     "  --stats FILE\n";
 
+const char *fbx_argv0 = "libfusebox";
 static const char *prog = "libfusebox exec";
+
+static void exec_help(FILE *f, const char *dflt)
+{
+    fprintf(f, "usage: %s [options] [--] CMD [ARG...]\n(default rung: %s)\n",
+            prog, dflt);
+    fputs(EXEC_OPTS, f);
+}
 
 static void usage_error(const char *fmt, ...)
 {
@@ -106,7 +156,7 @@ static void parse_exec(fbx_opts *o, int argc, char **argv)
         if (a[0] != '-' || !a[1])
             break;
         if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
-            fputs(EXEC_HELP, stdout);
+            exec_help(stdout, o->rung);
             exit(0);
         }
         if (opt_val(argc, argv, &i, "--config", &v))
@@ -180,14 +230,23 @@ static void parse_exec(fbx_opts *o, int argc, char **argv)
         usage_error("no command given (put it after --)");
 }
 
-static int run_exec_opts(fbx_opts *o)
+/* Runs one parsed command line (config already applied): picks the rung
+ * (auto: the probe's strongest), builds the broker, dispatches. */
+int run_exec_opts(fbx_opts *o)
 {
     const char *rung = o->rung;
     if (strcmp(rung, "auto") == 0) {
-        /* The probe is not ported: fuse when its user namespace view can
-         * be built here, else seccomp, which runs on every host the C
-         * port builds for. */
-        rung = fuse_unusable() ? "seccomp" : "fuse";
+        probe_info pi;
+        probe_run(&pi);
+        rung = probe_pick(&pi);
+        if (!rung) {
+            probe_free(&pi);
+            fbx_warn("no usable rung on this host; nothing ran");
+            return 126;
+        }
+        if (strcmp(rung, "fuse") == 0)
+            o->r1_launcher = r1_launcher(&pi, NULL, 0);
+        probe_free(&pi);
     }
     broker *b = make_broker(o);
     if (!o->trap_read && o->protect_read.n)
@@ -209,23 +268,124 @@ static int run_exec_opts(fbx_opts *o)
     return rc;
 }
 
-static int cmd_exec(int argc, char **argv)
+/* 0, or 1 after a warning: the config could not be loaded. */
+static int apply_config(fbx_opts *o)
+{
+    if (!o->config)
+        return 0;
+    jval *doc = NULL;
+    char *err = NULL;
+    if (config_load(o->config, 0, &doc, &err)) {
+        fbx_warn("%s; nothing ran", err ? err : o->config);
+        return 1;
+    }
+    o->config_doc = doc;
+    config_apply(o, doc);
+    return 0;
+}
+
+static int cmd_exec(int argc, char **argv, const char *dflt, const char *p)
 {
     fbx_opts o;
     opts_init(&o);
-    o.rung = "seccomp";
+    prog = p;
+    o.rung = dflt;
     parse_exec(&o, argc, argv);
-    if (o.config) {
-        jval *doc = NULL;
-        char *err = NULL;
-        if (config_load(o.config, 0, &doc, &err)) {
-            fbx_warn("%s; nothing ran", err ? err : o.config);
-            return 126;
-        }
-        o.config_doc = doc;
-        config_apply(&o, doc);
+    if (apply_config(&o))
+        return 126;
+    return run_exec_opts(&o);
+}
+
+/* run, and fusebox-cli's direct form (direct): prompts on the terminal
+ * that is there, an inner pty when stdin and stdout are one, /dev/tty
+ * otherwise; without any, run refuses and the direct form runs as exec
+ * (deny unless --ask says otherwise). */
+static int interactive(int argc, char **argv, const char *dflt,
+                       const char *p, int direct)
+{
+    fbx_opts o;
+    opts_init(&o);
+    prog = p;
+    o.rung = dflt;
+    parse_exec(&o, argc, argv);
+    int asked = (o.explicit_ & EX_ASK) != 0;
+    if (asked && !direct)
+        usage_error("run answers on the terminal; --ask is for exec");
+    if (apply_config(&o))
+        return 126;
+    if (asked)
+        return run_exec_opts(&o);
+    int nhead = (int)(o.cmd - argv);
+    if (nhead > 0 && strcmp(argv[nhead - 1], "--") == 0)
+        nhead--;
+    if (isatty(0) && isatty(1))
+        return run_inner_pty(&o, argv, nhead);
+    if (isatty(0) || isatty(1) || isatty(2) || !direct) {
+        int t = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
+        if (t >= 0)
+            return run_dev_tty(&o, argv, nhead, t);
+    }
+    if (!direct) {
+        fbx_warn("no controlling terminal for interactive prompts; "
+                 "nothing ran");
+        return 126;
     }
     return run_exec_opts(&o);
+}
+
+/* fusebox-cli (cli.main): R1 by default. */
+static int cli_main(int argc, char **argv)
+{
+    if (argc < 1) {
+        fputs(CLI_USAGE, stderr);
+        return 2;
+    }
+    const char *sub = argv[0];
+    if (!strcmp(sub, "-h") || !strcmp(sub, "--help")) {
+        fputs(CLI_USAGE, stdout);
+        fputs("\n", stdout);
+        prog = "fusebox-cli";
+        exec_help(stdout, "fuse");
+        return 0;
+    }
+    if (!strcmp(sub, "exec"))
+        return cmd_exec(argc - 1, argv + 1, "fuse", "fusebox-cli exec");
+    if (!strcmp(sub, "run"))
+        return interactive(argc - 1, argv + 1, "fuse", "fusebox-cli run", 0);
+    if (!strcmp(sub, "probe"))
+        return cmd_probe(argc - 1, argv + 1, "fusebox-cli probe");
+    if (!strcmp(sub, "prompter"))
+        return cmd_prompter(argc - 1, argv + 1);
+    if (!strcmp(sub, "rules"))
+        return cmd_rules(argc - 1, argv + 1, "fusebox-cli rules");
+    return interactive(argc, argv, "fuse", "fusebox-cli", 1);
+}
+
+/* libfusebox (cli.main_package): seccomp by default. */
+static int pkg_main(int argc, char **argv)
+{
+    const char *sub = argc > 0 ? argv[0] : "";
+    if (!strcmp(sub, "-h") || !strcmp(sub, "--help")) {
+        fputs(PKG_USAGE, stdout);
+        return 0;
+    }
+    if (!strcmp(sub, "--version")) {
+        puts(FBX_VERSION);
+        return 0;
+    }
+    if (!strcmp(sub, "exec"))
+        return cmd_exec(argc - 1, argv + 1, "seccomp", "libfusebox exec");
+    if (!strcmp(sub, "run"))
+        return interactive(argc - 1, argv + 1, "seccomp", "libfusebox run",
+                           0);
+    if (!strcmp(sub, "probe"))
+        return cmd_probe(argc - 1, argv + 1, "libfusebox probe");
+    if (!strcmp(sub, "prompter"))
+        return cmd_prompter(argc - 1, argv + 1);
+    if (!strcmp(sub, "rules"))
+        return cmd_rules(argc - 1, argv + 1, "libfusebox rules");
+    fputs(PKG_USAGE, stderr);
+    return 2;
 }
 
 int main(int argc, char **argv)
@@ -234,25 +394,14 @@ int main(int argc, char **argv)
      * supervisor handles, not a signal that kills it. */
     signal(SIGPIPE, SIG_IGN);
     signal(SIGXFSZ, SIG_IGN);
-    if (argc < 2) {
-        fputs(PKG_USAGE, stderr);
-        return 2;
-    }
-    if (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
-        fputs(PKG_USAGE, stdout);
-        return 0;
-    }
-    if (!strcmp(argv[1], "--version")) {
-        puts(FBX_VERSION);
-        return 0;
-    }
-    if (!strcmp(argv[1], "exec"))
-        return cmd_exec(argc - 2, argv + 2);
-    if (!strcmp(argv[1], "run") || !strcmp(argv[1], "probe")
-        || !strcmp(argv[1], "prompter") || !strcmp(argv[1], "rules")) {
-        fbx_warn("'%s' is not in the C port yet", argv[1]);
-        return 2;
-    }
-    fputs(PKG_USAGE, stderr);
-    return 2;
+    if (argc >= 2 && !strcmp(argv[1], "_stub"))
+        return cmd_stub(argc - 2, argv + 2);
+    if (argc > 0 && argv[0])
+        fbx_argv0 = argv[0];
+    const char *base = strrchr(fbx_argv0, '/');
+    base = base ? base + 1 : fbx_argv0;
+    if (!strcmp(base, "fusebox-cli"))
+        return cli_main(argc - 1, argv + 1);
+    return pkg_main(argc - 1, argv + 1);
 }
+
