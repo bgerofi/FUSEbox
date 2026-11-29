@@ -60,7 +60,7 @@ exit status and the resulting tree.  All thirteen agree.
 Performance
 -----------
 
-    python3 tests/bench.py [-n RUNS] [-t THREADS] [-o FILE.jsonl]
+    python3 tests/bench.py [-n RUNS] [-t THREADS] [--fuse] [-o FILE.jsonl]
 
 runs each workload bare, under each implementation's default policy
 (emulate, reads trapped) and under --mode allow (filter installed, nothing
@@ -87,3 +87,12 @@ Python cannot use more threads: with eight shells each running 50 cats
 (par8-cat-x50, bare 0.048 s), one thread gives py 0.386 / c 0.186 and
 eight threads give py 0.913 / c 0.117, the GIL making Python slower with
 more workers while C scales.
+
+For context, bench.py --fuse adds the Python fuse rung (not ported), which
+serves the protected trees from a FUSE mount and traps only exec and a few
+other syscalls.  Wall / child seconds: cat-x200 0.207 / 0.147, write-x500
+0.077 / 0.021, find-include 0.073 / 0.016, tar-linux-hdrs 0.076 / 0.021,
+python-x10 0.178 / 0.120, par8-cat-x50 (one thread) 0.129 / 0.067.  Once
+past its 58 ms start-up, the Python fuse rung runs these about as fast as
+the C seccomp rung (faster on the exec-heavy loops, slower on find and
+Python start-up), so a C fuse rung is the obvious next thing to port.

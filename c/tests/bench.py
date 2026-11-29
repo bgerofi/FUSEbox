@@ -84,6 +84,8 @@ def main():
     ap.add_argument("-o", help="append one JSON line per cell here")
     ap.add_argument("-t", type=int, default=1,
                     help="supervisor threads (--threads)")
+    ap.add_argument("--fuse", action="store_true",
+                    help="add the Python fuse rung (not in the C port)")
     ap.add_argument("workload", nargs="*")
     a = ap.parse_args()
     u = os.uname()
@@ -93,7 +95,9 @@ def main():
     for wl, script in WORKLOADS:
         if a.workload and wl not in a.workload:
             continue
-        for var, impl, extra in VARIANTS:
+        variants = VARIANTS + ([("py-fuse", PY, ["--rung", "fuse"])]
+                               if a.fuse else [])
+        for var, impl, extra in variants:
             label = "%s/%s" % (wl, var)
             runs = [run_once(impl, extra, script, label, a.t)
                     for _ in range(a.n)]
