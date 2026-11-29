@@ -80,7 +80,13 @@ nothing ran, 2 for a usage error.
 
 
 def _self_argv():
-    """Subprocess prefix that runs this exact libfusebox package."""
+    """Subprocess prefix that runs this exact libfusebox package.
+
+    FUSEBOX_BIN names another implementation of the same command line
+    instead (the C port), so the tests and sessions can drive it."""
+    alt = os.environ.get("FUSEBOX_BIN")
+    if alt:
+        return [alt]
     loader = globals().get("__loader__")
     archive = getattr(loader, "archive", None)
     if archive:

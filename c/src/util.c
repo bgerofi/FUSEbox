@@ -175,7 +175,7 @@ void fbx_warn(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vlog("fusebox: ", fmt, ap);
+    vlog("libfusebox: ", fmt, ap);
     va_end(ap);
 }
 
@@ -192,9 +192,9 @@ void fbx_die(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    vlog("fusebox: ", fmt, ap);
+    vlog("libfusebox: ", fmt, ap);
     va_end(ap);
-    _exit(1);
+    _exit(126);
 }
 
 double now_mono(void)

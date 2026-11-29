@@ -58,7 +58,7 @@ static void procs(proc_tab *t)
     if (!d)
         return;
     struct dirent *e;
-    char path[64], buf[1024], *f[4];
+    char path[300], buf[1024], *f[4];
     while ((e = readdir(d))) {
         if (!isdigit((unsigned char)e->d_name[0]))
             continue;
@@ -668,7 +668,7 @@ static int unix_dest(sc_req *rq, rawaddr *r)
         return sc_err(rq, EINVAL);
     const unsigned char *name = r->b + 2;
     size_t n = r->n - 2;
-    char key[260], what[300];
+    char key[260], what[PATH_MAX + 16];
     if (name[0] == 0) {
         unsigned long ino = abstract_ino(name, n);
         if (ino && abstract_held(name, n, ino))

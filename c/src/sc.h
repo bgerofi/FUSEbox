@@ -166,6 +166,12 @@ void sc_register_files(void);
 void sc_register_proc(void);
 extern const char *const SC_PROC_SELF0[];
 
+/* sc_run.c */
+pid_t sc_start(fbx_opts *o, broker *b, void (*prep)(void *), void *arg,
+               int trap_files, double *t0);
+int sc_finish(fbx_opts *o, pid_t pid, double t0, const char *rung);
+int sc_run(fbx_opts *o, broker *b);
+
 static inline int s32(uint64_t v) { return (int)(int32_t)(uint32_t)v; }
 
 #endif

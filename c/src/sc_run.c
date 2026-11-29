@@ -1,0 +1,456 @@
+/* The seccomp rung's supervisor: the worker threads that answer the
+ * listener, the launch of the sandboxed command, and the report at its
+ * end.  A port of the corresponding part of seccomp.py. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/seccomp.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "sc.h"
+
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+#ifndef SYS_pidfd_getfd
+#define SYS_pidfd_getfd 438
+#endif
+#ifndef PR_SET_CHILD_SUBREAPER
+#define PR_SET_CHILD_SUBREAPER 36
+#endif
+#ifndef TIOCGDEV
+#define TIOCGDEV 0x80045432
+#endif
+
+/* ---- workers ---- */
+
+static void *worker_main(void *arg)
+{
+    sc_worker *w = arg;
+    struct seccomp_notif n;
+    for (;;) {
+        memset(&n, 0, sizeof n);
+        if (ioctl(SUP.lfd, SECCOMP_IOCTL_NOTIF_RECV, &n) != 0) {
+            int e = errno;
+            if (e == EINTR || e == ENOENT)
+                continue;
+            sc_bug("NOTIF_RECV: %s", strerror(e));
+            return NULL;
+        }
+        double t0 = now_mono();
+        sc_req rq;
+        memset(&rq, 0, sizeof rq);
+        rq.w = w;
+        rq.id = n.id;
+        rq.tid = (int)n.pid;
+        rq.nr = n.data.nr;
+        for (int i = 0; i < 6; i++)
+            rq.a[i] = n.data.args[i];
+        rq.fds = rq.fdbuf;
+        rq.capfds = SC_INLINE_FDS;
+        rq.native = 1;
+        rq.ek = EK_NONE;
+        int oc = sc_handle(&rq);
+        double dt = now_mono() - t0;
+        if (rq.nr >= 0 && rq.nr < SC_NSYS && oc >= 0 && oc < OC_N) {
+            w->stats[rq.nr][oc].n++;
+            w->stats[rq.nr][oc].t += dt;
+        }
+    }
+}
+
+/* A worker more, started at launch and whenever every worker waits in a
+ * call that blocks (sc_park), so the calls that would unblock it are
+ * still answered. */
+void sc_spawn(void)
+{
+    sc_worker *w = xcalloc(1, sizeof *w);
+    pthread_mutex_lock(&SUP.lock);
+    SUP.workers = xrealloc(SUP.workers,
+                           (size_t)(SUP.nworkers + 1) * sizeof *SUP.workers);
+    SUP.workers[SUP.nworkers++] = w;
+    pthread_mutex_unlock(&SUP.lock);
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&w->th, &at, worker_main, w) != 0)
+        sc_bug("cannot start a worker thread");
+    pthread_attr_destroy(&at);
+}
+
+/* ---- supervisor state ---- */
+
+/* The terminals the supervisor itself holds: the descriptor guard lets
+ * the sandbox keep using them. */
+static void own_ttys(void)
+{
+    SUP.nttys = 0;
+    for (int fd = 0; fd < 3; fd++) {
+        unsigned int d = 0;
+        if (ioctl(fd, TIOCGDEV, &d) == 0 && SUP.nttys < 64)
+            SUP.ttys[SUP.nttys++] = d;
+    }
+    char buf[1024], *f[8];
+    long nr = 0;
+    if (sc_stat_fields("/proc/self/stat", f, 8, buf, sizeof buf) > 4)
+        nr = strtol(f[4], NULL, 10);
+    if (nr && SUP.nttys < 64) {
+        int seen = 0;
+        for (int i = 0; i < SUP.nttys; i++)
+            seen |= SUP.ttys[i] == (dev_t)nr;
+        if (!seen)
+            SUP.ttys[SUP.nttys++] = (dev_t)nr;
+    }
+}
+
+static void sup_init(fbx_opts *o, broker *b)
+{
+    SUP.mode = o->mode;
+    SUP.check = strcmp(o->mode, "check") == 0;
+    SUP.cont_mode = strcmp(o->mode, "continue") == 0;
+    SUP.trap_read = o->trap_read;
+    SUP.gate_reads = o->gate_reads;
+    SUP.guard = o->guard;
+    SUP.trap_exec = o->trap_exec;
+    pthread_mutex_init(&SUP.lock, NULL);
+    own_ttys();
+    struct stat st;
+    SUP.proc_dev = stat("/proc", &st) == 0 ? st.st_dev : 0;
+    SUP.pid = getpid();
+    snprintf(SUP.selfdir, sizeof SUP.selfdir, "/proc/%d", (int)SUP.pid);
+    SUP.root = 0;
+    SUP.b = b;
+    SUP.rootfd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    SUP.lfd = -1;
+    SUP.ndenied = 0;
+    SUP.uid = getuid();
+    dis_init(&SUP.written);
+    dis_init(&SUP.fuse_inos);
+    dis_init(&SUP.bound);
+    SUP.has_since = o->fresh_since >= 0;
+    SUP.since = o->fresh_since;
+    sc_register_files();
+    sc_register_proc();
+}
+
+/* ---- launch ---- */
+
+/* Whether the kernel can answer a call with an fd in one step
+ * (SECCOMP_ADDFD_FLAG_SEND): a bogus request fails with EINVAL only
+ * where the flag is unknown. */
+static int addfd_send(int lfd)
+{
+    if (getenv("LVSB_NO_ADDFD_SEND"))
+        return 0;
+    struct seccomp_notif_addfd a;
+    memset(&a, 0, sizeof a);
+    a.flags = SECCOMP_ADDFD_FLAG_SEND;
+    a.srcfd = 0xffffffffu;
+    if (ioctl(lfd, SECCOMP_IOCTL_NOTIF_ADDFD, &a) >= 0)
+        return 1;
+    return errno != EINVAL;
+}
+
+/* The child's listener fd, copied out of it with pidfd_getfd once it has
+ * written the number; "K" lets the child go on.  -2: check refused it
+ * and the child was killed. */
+static int take_fd(int sock, pid_t pid, int (*check)(int))
+{
+    int num = -1;
+    size_t got = 0;
+    while (got < sizeof num) {
+        ssize_t r = read(sock, (char *)&num + got, sizeof num - got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            return -1;
+        got += (size_t)r;
+    }
+    int p = (int)syscall(SYS_pidfd_open, pid, 0);
+    if (p < 0)
+        return -1;
+    int fd = (int)syscall(SYS_pidfd_getfd, p, num, 0);
+    close(p);
+    if (fd >= 0 && check && !check(fd)) {
+        kill(pid, SIGKILL);
+        close(fd);
+        return -2;
+    }
+    if (fd < 0) {
+        kill(pid, SIGKILL);
+        return -1;
+    }
+    if (write(sock, "K", 1) != 1)
+        fbx_dbg("cannot release the child: %s", strerror(errno));
+    return fd;
+}
+
+static void child_fail(const char *argv0, const char *what)
+{
+    int e = errno;
+    dprintf(2, "libfusebox: cannot start %s: %s%s[Errno %d] %s\n", argv0,
+            what, *what ? ": " : "", e, strerror(e));
+    _exit(127);
+}
+
+static void child(int sock, int other, const sc_prog *prog, char **argv,
+                  void (*prep)(void *), void *arg)
+{
+    close(other);
+    if (prep)
+        prep(arg);
+    if (prog) {
+        struct sock_fprog fp;
+        fp.len = (unsigned short)prog->n;
+        fp.filter = prog->insns;
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0)
+            child_fail(argv[0], "prctl(NO_NEW_PRIVS)");
+        int fd = (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
+                              SECCOMP_FILTER_FLAG_NEW_LISTENER, &fp);
+        if (fd < 0)
+            child_fail(argv[0], "seccomp(SET_MODE_FILTER)");
+        char k;
+        if (write(sock, &fd, sizeof fd) != sizeof fd || read(sock, &k, 1) != 1)
+            _exit(127);
+        close(fd);
+    }
+    close(sock);
+    if (syscall(SYS_close_range, 3U, ~0U, 0U) != 0)
+        for (int i = 3; i < 65536; i++)
+            close(i);
+    signal(SIGPIPE, SIG_DFL);
+    signal(SIGXFSZ, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    execvp(argv[0], argv);
+    child_fail(argv[0], "");
+}
+
+/* Starts the command under the filter and the workers answering it.
+ * prep runs in the child before the filter (the fuse rung's mounts).
+ * Returns the child's pid, or -1 when nothing runs. */
+pid_t sc_start(fbx_opts *o, broker *b, void (*prep)(void *), void *arg,
+               int trap_files, double *t0)
+{
+    sup_init(o, b);
+    sc_prog prog = {0};
+    const sc_prog *pp = NULL;
+    *t0 = now_wall();
+    if (strcmp(o->mode, "none") != 0) {
+        uint32_t action = strcmp(o->mode, "allow") == 0
+                              ? SECCOMP_RET_ALLOW : SECCOMP_RET_USER_NOTIF;
+        if (sc_build_filter(&prog, action, o->trap_exec, o->trap_read,
+                            trap_files) != 0) {
+            fbx_warn("cannot build the seccomp filter");
+            return -1;
+        }
+        pp = &prog;
+    }
+    prctl(PR_SET_CHILD_SUBREAPER, 1L, 0L, 0L, 0L);
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+        fbx_warn("socketpair: %s", strerror(errno));
+        free(prog.insns);
+        return -1;
+    }
+    *t0 = now_wall();
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0)
+        child(sv[1], sv[0], pp, o->cmd, prep, arg);
+    close(sv[1]);
+    if (pid < 0) {
+        fbx_warn("fork: %s", strerror(errno));
+        close(sv[0]);
+        free(prog.insns);
+        return -1;
+    }
+    SUP.root = pid;
+    signal(SIGINT, SIG_IGN);
+    if (pp) {
+        int emulate = strcmp(o->mode, "emulate") == 0
+                      && (trap_files || o->trap_read);
+        SUP.lfd = take_fd(sv[0], pid, emulate ? addfd_send : NULL);
+        if (SUP.lfd == -2)
+            fbx_warn("this kernel cannot answer a call with an fd in one "
+                     "step (SECCOMP_ADDFD_FLAG_SEND, Linux 5.14+), which %s "
+                     "needs", trap_files
+                     ? "performing the command's file calls"
+                     : "gating reads outside the fuse rung's view (home, "
+                       "the working directory, --write and --gate trees)");
+        if (SUP.lfd < 0) {
+            close(sv[0]);
+            free(prog.insns);
+            int st;
+            while (waitpid(-1, &st, 0) > 0 || errno == EINTR)
+                ;
+            return -1;
+        }
+        int n = o->threads > 1 ? o->threads : 1;
+        for (int i = 0; i < n; i++)
+            sc_spawn();
+    }
+    close(sv[0]);
+    free(prog.insns);
+    return pid;
+}
+
+/* Waits for every process left in the tree (the supervisor is their
+ * subreaper) and returns the command's own wait status. */
+static int reap(pid_t pid)
+{
+    int status = 0, st;
+    for (;;) {
+        pid_t p = waitpid(-1, &st, 0);
+        if (p < 0) {
+            if (errno == EINTR)
+                continue;
+            return status;
+        }
+        if (p == pid)
+            status = st;
+    }
+}
+
+typedef struct agg { int nr, oc; long n; double t; } agg;
+
+static int agg_cmp(const void *x, const void *y)
+{
+    const agg *a = x, *b = y;
+    if (a->n != b->n)
+        return a->n < b->n ? 1 : -1;
+    if (a->nr != b->nr)
+        return a->nr - b->nr;
+    return a->oc - b->oc;
+}
+
+static const char *nr_name(int nr, char *tmp, size_t sz)
+{
+    const char *s = sc_sysname(nr);
+    if (s)
+        return s;
+    snprintf(tmp, sz, "%d", nr);
+    return tmp;
+}
+
+static void report(double wall, const char *out, const char *rung)
+{
+    agg *ag = NULL;
+    int na = 0, nw;
+    long total = 0;
+    double busy = 0;
+    pthread_mutex_lock(&SUP.lock);
+    nw = SUP.nworkers;
+    for (int nr = 0; nr < SC_NSYS; nr++)
+        for (int oc = 0; oc < OC_N; oc++) {
+            long n = 0;
+            double t = 0;
+            for (int i = 0; i < nw; i++) {
+                n += SUP.workers[i]->stats[nr][oc].n;
+                t += SUP.workers[i]->stats[nr][oc].t;
+            }
+            if (!n)
+                continue;
+            ag = xrealloc(ag, (size_t)(na + 1) * sizeof *ag);
+            ag[na].nr = nr;
+            ag[na].oc = oc;
+            ag[na].n = n;
+            ag[na++].t = t;
+            total += n;
+            busy += t;
+        }
+    pthread_mutex_unlock(&SUP.lock);
+    if (na > 1)
+        qsort(ag, (size_t)na, sizeof *ag, agg_cmp);
+    char tmp[16];
+    fprintf(stderr, "libfusebox: rung=%s mode=%s%s threads=%d wall=%.3fs "
+            "notifications=%ld handler=%.3fs denied=%ld\n", rung, SUP.mode,
+            SUP.trap_read ? "+read" : "", nw, wall, total, busy, SUP.ndenied);
+    for (int i = 0; i < na; i++)
+        fprintf(stderr, "libfusebox:   %-12s %-8s %8ld  %7.1f us\n",
+                nr_name(ag[i].nr, tmp, sizeof tmp), sc_oc_name[ag[i].oc],
+                ag[i].n, 1e6 * ag[i].t / (double)ag[i].n);
+    sbuf dec = {0};
+    broker_summary(SUP.b, &dec);
+    fprintf(stderr, "libfusebox: decisions %s\n", sb_str(&dec));
+    pthread_mutex_lock(&SUP.lock);
+    for (size_t i = 0; i < (size_t)SUP.bugs.n; i++)
+        fprintf(stderr, "libfusebox: BUG %s\n", SUP.bugs.v[i]);
+    int nbugs = (int)SUP.bugs.n;
+    pthread_mutex_unlock(&SUP.lock);
+    if (out && *out) {
+        sbuf j = {0};
+        const char *label = getenv("LVSB_LABEL");
+        sb_puts(&j, "{\"rung\": ");
+        sb_json_str(&j, rung);
+        sb_puts(&j, ", \"mode\": ");
+        sb_json_str(&j, SUP.mode);
+        sb_printf(&j, ", \"trap_read\": %s, \"threads\": %d, \"wall\": %.6f, "
+                  "\"notifications\": %ld, \"handler_s\": %.6f, "
+                  "\"denied\": %ld, \"bugs\": %d, \"decisions\": ",
+                  SUP.trap_read ? "true" : "false", nw, wall, total, busy,
+                  SUP.ndenied, nbugs);
+        sb_puts(&j, dec.p ? sb_str(&dec) : "{}");
+        sb_puts(&j, ", \"per\": {");
+        for (int i = 0; i < na; i++) {
+            char key[64];
+            snprintf(key, sizeof key, "%s/%s",
+                     nr_name(ag[i].nr, tmp, sizeof tmp), sc_oc_name[ag[i].oc]);
+            if (i)
+                sb_puts(&j, ", ");
+            sb_json_str(&j, key);
+            sb_printf(&j, ": [%ld, %.9f]", ag[i].n, ag[i].t);
+        }
+        sb_puts(&j, "}, \"label\": ");
+        sb_json_str(&j, label ? label : "");
+        sb_puts(&j, "}\n");
+        FILE *f = fopen(out, "a");
+        if (!f) {
+            fbx_warn("cannot write %s: %s", out, strerror(errno));
+        } else {
+            fputs(sb_str(&j), f);
+            fclose(f);
+        }
+        sb_free(&j);
+    }
+    sb_free(&dec);
+    free(ag);
+}
+
+/* Waits for the tree to end, reports, and turns the command's status
+ * into ours (128+signal for a signal, as a shell does). */
+int sc_finish(fbx_opts *o, pid_t pid, double t0, const char *rung)
+{
+    umask(0);
+    int st = reap(pid);
+    double wall = now_wall() - t0;
+    if (o->verbose || o->stats)
+        report(wall, o->stats_file, rung);
+    if (WIFSIGNALED(st))
+        return 128 + WTERMSIG(st);
+    return WEXITSTATUS(st);
+}
+
+int sc_run(fbx_opts *o, broker *b)
+{
+    double t0;
+    pid_t pid = sc_start(o, b, NULL, NULL, 1, &t0);
+    if (pid < 0) {
+        fbx_warn("sandbox setup failed; nothing ran");
+        return 126;
+    }
+    return sc_finish(o, pid, t0, "seccomp");
+}
