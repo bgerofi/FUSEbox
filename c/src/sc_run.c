@@ -126,6 +126,7 @@ static void sup_init(fbx_opts *o, broker *b)
     SUP.gate_reads = o->gate_reads;
     SUP.guard = o->guard;
     SUP.trap_exec = o->trap_exec;
+    SUP.host_paths = o->host_paths;
     pthread_mutex_init(&SUP.lock, NULL);
     own_ttys();
     struct stat st;

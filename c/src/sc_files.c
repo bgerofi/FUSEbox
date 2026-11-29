@@ -162,7 +162,14 @@ static int open_read(sc_req *rq, int dirfd, uint64_t addr, int fl)
             snprintf(link, sizeof(link), "/proc/%d/fd/%d", rq->tid, dirfd);
             viafd = 1;
         }
-        base = sc_pinned(rq, AT_FDCWD, link, O_PATH | O_DIRECTORY);
+        const char *via = link;
+        char host[PATH_MAX];
+        if (SUP.host_paths) {
+            if (sc_host_path(rq, link, host) < 0)
+                return -1;
+            via = host;
+        }
+        base = sc_pinned(rq, AT_FDCWD, via, O_PATH | O_DIRECTORY);
         if (base < 0) {
             struct stat st;
             if (rq->eno == ENOENT && viafd && lstat(link, &st) < 0)
@@ -536,6 +543,13 @@ static int h_exec(sc_req *rq)
             snprintf(magic, sizeof(magic), "/proc/%d/fd/%d", rq->tid,
                      s32(a[0]));
             o = sc_pinned(rq, AT_FDCWD, magic, O_PATH);
+            if (o >= 0 && SUP.host_paths && fstat(o, &st) < 0) {
+                /* on the target's FUSE view */
+                char host[PATH_MAX];
+                if (sc_host_path(rq, magic, host) < 0)
+                    goto failed;
+                o = sc_pinned(rq, AT_FDCWD, host, O_PATH);
+            }
             goto pinned;
         }
         if (n < 0)

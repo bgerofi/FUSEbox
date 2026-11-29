@@ -33,6 +33,7 @@ typedef struct fbx_opts {
     const char *stats_file;
     const char *mode;            /* emulate|check|allow|none */
     int threads, verbose, gate_reads;
+    int host_paths;              /* set by the fuse rung */
     double fresh_since;          /* < 0: unset */
     char **cmd;
     int ncmd;
@@ -54,5 +55,10 @@ void procinfo_free(procinfo *pi);
 int config_load(const char *path, int missing_ok, jval **doc, char **err);
 /* apply_config: presets from a config doc, unless given explicitly. */
 void config_apply(fbx_opts *o, const jval *doc);
+
+/* fuse.c: the fuse rung (R1). */
+int fuse_run(fbx_opts *o, broker *b);
+/* NULL when R1 can start here, else why not. */
+const char *fuse_unusable(void);
 
 #endif

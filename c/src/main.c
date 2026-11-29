@@ -1,6 +1,7 @@
 /* libfusebox, the C port: "exec" runs a command in the sandbox.  The
  * options and their meaning follow cli.py (main_package, exec_parser and
- * run_exec_opts); only the seccomp rung is ported so far. */
+ * run_exec_opts); the fuse (R1, user namespace only) and seccomp rungs
+ * are ported. */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdarg.h>
@@ -14,7 +15,7 @@
 static const char PKG_USAGE[] =
     "usage: libfusebox {exec,run,probe,prompter,rules} ...\n"
     "  exec [options] [--] CMD [ARG...]   run CMD in the sandbox\n"
-    "(C port " FBX_VERSION ": exec with the seccomp rung only)\n";
+    "(C port " FBX_VERSION ": exec with the fuse and seccomp rungs)\n";
 
 static const char EXEC_HELP[] =
     "usage: libfusebox exec [options] [--] CMD [ARG...]\n"
@@ -183,9 +184,10 @@ static int run_exec_opts(fbx_opts *o)
 {
     const char *rung = o->rung;
     if (strcmp(rung, "auto") == 0) {
-        /* The probe is not ported: seccomp runs on every host the C port
-         * builds for. */
-        rung = "seccomp";
+        /* The probe is not ported: fuse when its user namespace view can
+         * be built here, else seccomp, which runs on every host the C
+         * port builds for. */
+        rung = fuse_unusable() ? "seccomp" : "fuse";
     }
     broker *b = make_broker(o);
     if (!o->trap_read && o->protect_read.n)
@@ -197,6 +199,8 @@ static int run_exec_opts(fbx_opts *o)
     int rc;
     if (strcmp(rung, "seccomp") == 0) {
         rc = sc_run(o, b);
+    } else if (strcmp(rung, "fuse") == 0) {
+        rc = fuse_run(o, b);
     } else {
         fbx_warn("the %s rung is not in the C port yet; nothing ran", rung);
         rc = 126;

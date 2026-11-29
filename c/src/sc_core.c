@@ -577,10 +577,36 @@ int sc_base(sc_req *rq, int dirfd, const char *p)
         return sc_err(rq, EBADF);
     else
         snprintf(link, sizeof(link), "/proc/%d/fd/%d", rq->tid, dirfd);
-    int fd = sc_pinned(rq, AT_FDCWD, link, O_PATH | O_DIRECTORY);
+    int fd;
+    if (SUP.host_paths) {
+        char t[PATH_MAX];
+        if (sc_host_path(rq, link, t) < 0)
+            return -1;
+        const char *r = t;
+        while (*r == '/')
+            r++;
+        fd = sc_pinned(rq, SUP.rootfd, *r ? r : ".", O_PATH | O_DIRECTORY);
+    } else
+        fd = sc_pinned(rq, AT_FDCWD, link, O_PATH | O_DIRECTORY);
     if (fd < 0 && rq->eno == ENOENT)
         rq->eno = EBADF;
     return fd;
+}
+
+/* R1: the target's directories may be on its FUSE view, which only its
+ * own user namespace may use; the same path on the host is the same
+ * directory (the view passes through), so go there instead.  What is
+ * opened is checked afterwards, so a rename in between can only make the
+ * call fail or read what the policy allows. */
+int sc_host_path(sc_req *rq, const char *link, char out[PATH_MAX])
+{
+    ssize_t n = readlink(link, out, PATH_MAX - 1);
+    if (n < 0)
+        return sc_err(rq, errno == ENOENT ? EBADF : errno);
+    out[n] = 0;
+    if (out[0] != '/')
+        return sc_err(rq, ENOTDIR);
+    return 0;
 }
 
 /* ---- path strings ---- */

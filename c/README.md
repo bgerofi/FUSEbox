@@ -1,11 +1,11 @@
 FUSEbox in C
 ============
 
-A C port of FUSEbox's seccomp rung, written to measure what the supervisor
-costs when it is not written in Python.  It runs the same policy with the
-same syscall handlers as the Python libfusebox, so the two can be timed
-against each other on identical work.  It is a port of one rung, not a
-replacement for the library.
+A C port of FUSEbox's fuse rung (R1) and seccomp rung, written to measure
+what the sandbox costs when it is not written in Python.  It runs the same
+policy with the same FUSE operations and syscall handlers as the Python
+libfusebox, so the two can be timed against each other on identical work.
+It is a port of two rungs, not a replacement for the library.
 
 Status
 ------
@@ -17,11 +17,28 @@ its worker threads, the --stats record, and `fusebox exec` with all of
 libfusebox's exec options.  Asks are answered by --ask or by a unix-socket
 prompter (prompt.c, a client of the Python prompter; untested so far).
 
-Not ported: the fuse rung (R1), the landlock rung, the probe behind
---rung auto (which here means seccomp), and the run, probe, prompter and
-rules subcommands; each says so and exits with status 2 or 126 without
-running anything.  The syscall tables are x86_64 only: an aarch64 build
-compiles but refuses the seccomp rung.
+The fuse rung (fuse.c) builds the same view as Python's in an unprivileged
+user and mount namespace: the gated trees (HOME, the working directory
+and every --write grant) are served by a FUSE server thread that speaks
+/dev/fuse directly (no libfuse), the scratch dirs (/tmp, /var/tmp,
+/dev/shm) stay native and writable, everything else is remounted
+read-only, ssh client configs are shadowed and the child gets a private
+devpts.  The server implements the operations of Python's fusegate,
+including parked requests while a question is open, FUSE interrupts and
+the linger after the command exits.  The rung's seccomp side (exec,
+sockets, signals, and reads when --read-via seccomp) is the supervisor
+above; since the child's cwd and fds name paths in its own view, that
+supervisor resolves them through the host's /proc links instead.
+--rung auto picks fuse when /dev/fuse and an unprivileged user namespace
+are usable, else seccomp.
+
+Not ported: R1's bwrap launcher (for hosts that refuse unprivileged user
+namespaces, such as Ubuntu 24.04 under AppArmor), the check of which
+process a FUSE request comes from ("outsiders" in the -v summary is always
+0), the landlock rung, the probe, and the run, probe, prompter and rules
+subcommands; each missing piece says so and exits with status 2 or 126
+without running anything.  The syscall tables are x86_64 only: an aarch64
+build compiles but refuses both rungs, which share the seccomp filter.
 
 Building
 --------
@@ -32,67 +49,86 @@ Building
 
 ZIG is a command that runs zig, for example "python3 -m ziglang" with the
 ziglang wheel installed.  All three build without warnings.  Sizes:
-fusebox 472,856 bytes (with debug info), fusebox-x86_64 210,872 bytes,
-fusebox-aarch64 212,968 bytes.  The source is 6,286 lines of C.
+fusebox 656,816 bytes (with debug info), fusebox-x86_64 245,840 bytes,
+fusebox-aarch64 247,112 bytes.  The source is 8,803 lines of C, 2,464 of
+them the fuse rung.
 
 Using it
 --------
 
-    ./fusebox exec --write "$PWD" -- make
+    ./fusebox exec --rung fuse --write "$PWD" -- make
     ./fusebox exec -v --stats s.jsonl --trap-read --secret ~/.ssh -- sh
 
-The default rung of `fusebox exec` is seccomp.  FUSEBOX_BIN=/path/fusebox
-makes the Python libfusebox start this binary instead of itself, so a
-Python session or test drives the C supervisor; tests that need the fuse
-rung then fail with "not in the C port yet".
+The default rung of `fusebox exec` is seccomp, as in libfusebox exec.
+FUSEBOX_BIN=/path/fusebox makes the Python libfusebox start this binary
+instead of itself, so a Python session or test drives the C sandbox.
 
 Testing
 -------
 
     sh tests/cmp.sh      # FBX_C=./fusebox-x86_64 to check the static build
 
-runs thirteen cases (exit status, death by signal, writes inside and outside
---write, symlink, rename and hard-link escapes, --protect-read, --secret,
---mode check/allow/none, four threads, kill outside the sandbox, a --config
-file, a missing command) under both implementations and compares output,
-exit status and the resulting tree.  All thirteen agree.
+runs seventeen cases in each rung (exit status, death by signal, writes
+inside and outside --write, symlink, rename and hard-link escapes,
+--protect-read, --secret, --mode check/allow/none, four threads, kill
+outside the sandbox, a --config file, a missing command, a tree built,
+archived and unpacked again, exec of a freshly written file, directory
+renames across the policy boundary, an 8 MiB copy) under both
+implementations and compares output, exit status and the resulting tree.
+The scratch tree is under HOME, since the fuse rung leaves /tmp native.
+All 34 agree, with the glibc and with the static musl build.  The Python
+suite (tests/test_libfusebox.py) passes 15 of 15 with FUSEBOX_BIN set to
+the C binary.
 
 Performance
 -----------
 
     python3 tests/bench.py [-n RUNS] [-t THREADS] [--fuse] [-o FILE.jsonl]
 
-runs each workload bare, under each implementation's default policy
-(emulate, reads trapped) and under --mode allow (filter installed, nothing
-trapped).  Median of 5 runs, wall time of the whole launch in seconds, on a
-224-cpu x86_64 host, RHEL 9 kernel 5.14, Python 3.14, glibc build:
+runs each workload bare, under each implementation's seccomp rung with its
+default policy (emulate, reads trapped), under --mode allow (filter
+installed, nothing trapped) and, with --fuse, under each fuse rung.  Runs
+happen under HOME, which the fuse rung serves through FUSE; the *-here
+workloads read a copy of /usr/include/linux there, the others read /etc
+and /usr, which the fuse rung leaves to the kernel.  Median of 5 runs,
+wall time of the whole launch in seconds, one supervisor thread, on a
+224-cpu x86_64 host, RHEL 9 kernel 5.14, XFS, Python 3.14, glibc build:
 
-    workload          bare     py      c   py-allow c-allow  notifs
-    cat-x200         0.125  0.326  0.199    0.189   0.128     6470
-    write-x500       0.009  0.089  0.024    0.067   0.010      569
-    find-include     0.003  0.068  0.008    0.063   0.005      187
-    tar-linux-hdrs   0.008  0.089  0.023    0.067   0.009      911
-    python-x10       0.089  0.166  0.102    0.150   0.092      628
+    workload        bare    py     c  py-allow c-allow py-fuse c-fuse
+    cat-x200        .123  .319  .195    .185    .125    .204   .136
+    cat-here-x200   .124  .316  .192    .182    .125    .214   .142
+    write-x500      .008  .086  .023    .065    .009    .112   .032
+    find-include    .003  .066  .008    .062    .005    .073   .010
+    find-here       .003  .064  .006    .061    .005    .073   .013
+    tar-linux-hdrs  .008  .087  .022    .065    .009    .079   .014
+    tar-here        .007  .092  .023    .066    .009    .131   .045
+    untar-here      .013  .148  .059    .072    .015    .169   .077
+    grep-here       .007  .087  .023    .066    .009    .127   .044
+    python-x10      .088  .163  .099    .147    .089    .178   .107
+    par8-cat-x50    .049  .379  .185    .114    .052    .129   .055
 
-Handler time per notification, Python / C, in microseconds: 19.1 / 9.2,
-40.4 / 27.8, 25.0 / 13.9, 24.3 / 14.8, 21.0 / 11.2.
+Starting the Python sandbox costs about 58 ms before the command runs
+(interpreter and imports; py-allow minus c-allow), the C one 1-2 ms.
 
-Three things show.  Starting the Python supervisor costs about 58 ms before
-the command runs (interpreter and imports; py-allow minus c-allow), the C
-one 1-2 ms.  Per notification C takes half the time or a little more, not
-a tenth: the handlers are dominated by syscalls (an emulated open makes
-about three ioctls, two fstats, two readlinks, a process_vm_readv and an
-openat2, per strace -c), which cost the same from either language.  And
-Python cannot use more threads: with eight shells each running 50 cats
-(par8-cat-x50, bare 0.048 s), one thread gives py 0.386 / c 0.186 and
-eight threads give py 0.913 / c 0.117, the GIL making Python slower with
-more workers while C scales.
+Seccomp rung: per notification C takes half the time or a little more
+(9-27 us against 18-40 us), not a tenth: the handlers are dominated by
+syscalls (an emulated open makes about three ioctls, two fstats, two
+readlinks, a process_vm_readv and an openat2, per strace -c), which cost
+the same from either language.
 
-For context, bench.py --fuse adds the Python fuse rung (not ported), which
-serves the protected trees from a FUSE mount and traps only exec and a few
-other syscalls.  Wall / child seconds: cat-x200 0.207 / 0.147, write-x500
-0.077 / 0.021, find-include 0.073 / 0.016, tar-linux-hdrs 0.076 / 0.021,
-python-x10 0.178 / 0.120, par8-cat-x50 (one thread) 0.129 / 0.067.  Once
-past its 58 ms start-up, the Python fuse rung runs these about as fast as
-the C seccomp rung (faster on the exec-heavy loops, slower on find and
-Python start-up), so a C fuse rung is the obvious next thing to port.
+Fuse rung: work the rung leaves to the kernel (/etc, /usr, Python
+start-up, the parallel cats) runs within a few ms of the floor in C, since
+only exec and a few other syscalls are trapped.  Work inside the gated tree
+pays a FUSE round trip for every lookup, getattr, open, read, write and
+release: past start-up, Python's server adds 60-100 ms to tar, grep and
+untar of the 5 MB header tree and C's 35-65 ms, so C serves FUSE in about
+60 % of Python's time, the same ratio as the seccomp handlers and for the
+same reason.  In the gated tree the C fuse rung is slower than the C
+seccomp rung (tar-here .045 against .023), which traps opens only.
+
+Threads: Python cannot use more of them.  With eight shells each running
+50 cats (par8-cat-x50), eight supervisor threads give py 0.911 (0.379 with
+one), c 0.120, py-fuse 0.143 and c-fuse 0.057: the GIL makes Python slower
+with more workers, C scales, and the fuse rung barely traps this work.
+Both fuse servers are one thread; untar-here with eight supervisor threads
+gives py-fuse 0.171 and c-fuse 0.078, as with one.

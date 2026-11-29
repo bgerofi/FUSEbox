@@ -66,6 +66,7 @@ int dis_has(diset *s, dev_t dev, ino_t ino);
 typedef struct sc_sup {
     const char *mode;
     int check, cont_mode, trap_read, gate_reads, guard, trap_exec;
+    int host_paths;              /* R1: resolve cwd/fd links on the host */
     dev_t proc_dev;
     pid_t pid, root;
     char selfdir[32];
@@ -127,6 +128,7 @@ int sc_resolve(sc_req *rq, const char *p, int flags, int base);
 int sc_realpath(sc_req *rq, int fd, char out[PATH_MAX]);
 int sc_fd_dir(sc_req *rq, const char *rp);
 int sc_base(sc_req *rq, int dirfd, const char *p);
+int sc_host_path(sc_req *rq, const char *link, char out[PATH_MAX]);
 int sc_at(sc_req *rq, int dirfd, uint64_t addr, char name[PATH_MAX]);
 int sc_at_path(sc_req *rq, int dirfd, const char *p, char name[PATH_MAX]);
 int sc_relink(sc_req *rq, int pfd, const char *link, char name[PATH_MAX]);
