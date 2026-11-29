@@ -1,21 +1,27 @@
 FUSEbox in C
 ============
 
-A C port of FUSEbox's fuse rung (R1) and seccomp rung, written to measure
-what the sandbox costs when it is not written in Python.  It runs the same
-policy with the same FUSE operations and syscall handlers as the Python
-libfusebox, so the two can be timed against each other on identical work.
-It is a port of two rungs, not a replacement for the library.
+A C port of libFUSEbox, written to measure what the sandbox costs when it
+is not written in Python.  It runs the same policy with the same FUSE
+operations, Landlock ruleset and syscall handlers as the Python library
+and takes the same command lines, so the two can be timed against each
+other on identical work and either can stand in for the other.
 
 Status
 ------
 
-Ported: the policy core (rules, paths, config files, the broker and its
-decisions), the seccomp user-notification filter, every syscall handler of
-the seccomp rung (files, sockets, processes, ttys, exec), the supervisor with
-its worker threads, the --stats record, and `fusebox exec` with all of
-libfusebox's exec options.  Asks are answered by --ask or by a unix-socket
-prompter (prompt.c, a client of the Python prompter; untested so far).
+All of libfusebox's command-line surface is ported:
+
+- The policy core (rules, paths, config files, the broker and its
+  decisions), the seccomp user-notification filter, every syscall handler
+  (files, sockets, processes, ttys, exec), the supervisor with its worker
+  threads, and the --stats record.
+- All three rungs: seccomp (R3), fuse (R1) and landlock (R2), chosen by
+  --rung auto as the Python probe chooses.
+- The subcommands exec, run, probe [--json], prompter SOCK and rules
+  --config FILE, as `fusebox SUB` (Python's `libfusebox SUB`) and, when
+  the binary is called as fusebox-cli (`ln -s fusebox fusebox-cli`), in
+  cli.main's form: R1 by default and `fusebox-cli [options] -- CMD`.
 
 The fuse rung (fuse.c) builds the same view as Python's in an unprivileged
 user and mount namespace: the gated trees (HOME, the working directory
@@ -24,21 +30,45 @@ and every --write grant) are served by a FUSE server thread that speaks
 /dev/shm) stay native and writable, everything else is remounted
 read-only, ssh client configs are shadowed and the child gets a private
 devpts.  The server implements the operations of Python's fusegate,
-including parked requests while a question is open, FUSE interrupts and
-the linger after the command exits.  The rung's seccomp side (exec,
-sockets, signals, and reads when --read-via seccomp) is the supervisor
-above; since the child's cwd and fds name paths in its own view, that
-supervisor resolves them through the host's /proc links instead.
---rung auto picks fuse when /dev/fuse and an unprivileged user namespace
-are usable, else seccomp.
+including parked requests while a question is open, FUSE interrupts, the
+linger after the command exits and the check of which process a request
+comes from (outsiders are refused).  Where unprivileged user namespaces
+are refused but the system's bubblewrap is let through (Ubuntu 25.04+
+under AppArmor), the rung starts through /usr/bin/bwrap instead (bwrap.c);
+LVSB_BWRAP=1 forces that launcher, as in Python.  The rung's seccomp side
+(exec, sockets, signals, and reads when --read-via seccomp) is the
+supervisor above; since the child's cwd and fds name paths in its own
+view, that supervisor resolves them through the host's /proc links.
 
-Not ported: R1's bwrap launcher (for hosts that refuse unprivileged user
-namespaces, such as Ubuntu 24.04 under AppArmor), the check of which
-process a FUSE request comes from ("outsiders" in the -v summary is always
-0), the landlock rung, the probe, and the run, probe, prompter and rules
-subcommands; each missing piece says so and exits with status 2 or 126
-without running anything.  The syscall tables are x86_64 only: an aarch64
-build compiles but refuses both rungs, which share the seccomp filter.
+The landlock rung (landlock.c) builds the same ruleset as landlock.py:
+reads are allowed everywhere but beneath the protected paths (carved out
+by granting each sibling on the way down), the sandbox's own ttys and the
+system's write files are granted, and outside emulate mode so are the
+allowed write trees.  The child enters the domain before the seccomp
+filter, and the supervisor runs over it; in check mode a write is
+CONTINUEd only where those grants cover it.
+
+run asks on the terminal: the command gets an inner pty whose size
+follows the outer one, or the questions go to /dev/tty when stdin is not
+a terminal.  prompter answers --ask unix:SOCK from another terminal and,
+like Python's, refuses a peer under more seccomp filters than itself,
+since that peer is inside a sandbox.
+
+Known differences and gaps:
+
+- The landlock rung is untested past its refusal: the development host
+  has no Landlock, where both implementations refuse identically.  Its
+  ruleset still needs a run on a host with Landlock.
+- Usage and -h text is condensed; error lines match argparse's, but the
+  usage printed with them is shorter.
+- A config file that is not valid JSON is refused with a different
+  message than Python's json module gives.
+- Paths are quoted as Python's repr quotes them, except that non-ASCII
+  characters Python deems unprintable are not escaped.
+- The syscall tables are x86_64 only, as in libfusebox: an aarch64 build
+  compiles and runs the subcommands but refuses every rung, since all of
+  them use the seccomp filter.  The FUSE server is one thread, as is
+  Python's.
 
 Building
 --------
@@ -49,15 +79,19 @@ Building
 
 ZIG is a command that runs zig, for example "python3 -m ziglang" with the
 ziglang wheel installed.  All three build without warnings.  Sizes:
-fusebox 656,816 bytes (with debug info), fusebox-x86_64 245,840 bytes,
-fusebox-aarch64 247,112 bytes.  The source is 8,803 lines of C, 2,464 of
-them the fuse rung.
+fusebox 889,128 bytes (with debug info), fusebox-x86_64 302,440 bytes,
+fusebox-aarch64 301,752 bytes.  The source is 12,557 lines of C: 2,545 of
+them the fuse rung, 1,074 the bwrap launcher, 452 the landlock rung.
 
 Using it
 --------
 
     ./fusebox exec --rung fuse --write "$PWD" -- make
     ./fusebox exec -v --stats s.jsonl --trap-read --secret ~/.ssh -- sh
+    ./fusebox run -- sh                        # asks on this terminal
+    ./fusebox prompter /tmp/p.sock             # in another terminal:
+    ./fusebox exec --ask unix:/tmp/p.sock -- sh
+    ./fusebox probe
 
 The default rung of `fusebox exec` is seccomp, as in libfusebox exec.
 FUSEBOX_BIN=/path/fusebox makes the Python libfusebox start this binary
@@ -67,18 +101,31 @@ Testing
 -------
 
     sh tests/cmp.sh      # FBX_C=./fusebox-x86_64 to check the static build
+    python3 tests/ptycmp.py
 
-runs seventeen cases in each rung (exit status, death by signal, writes
-inside and outside --write, symlink, rename and hard-link escapes,
---protect-read, --secret, --mode check/allow/none, four threads, kill
-outside the sandbox, a --config file, a missing command, a tree built,
-archived and unpacked again, exec of a freshly written file, directory
-renames across the policy boundary, an 8 MiB copy) under both
-implementations and compares output, exit status and the resulting tree.
-The scratch tree is under HOME, since the fuse rung leaves /tmp native.
-All 34 agree, with the glibc and with the static musl build.  The Python
-suite (tests/test_libfusebox.py) passes 15 of 15 with FUSEBOX_BIN set to
-the C binary.
+cmp.sh runs seventeen cases in each rung of $RUNGS (exit status, death by
+signal, writes inside and outside --write, symlink, rename and hard-link
+escapes, --protect-read, --secret, --mode check/allow/none, four threads,
+kill outside the sandbox, a --config file, a missing command, a tree
+built, archived and unpacked again, exec of a freshly written file,
+directory renames across the policy boundary, an 8 MiB copy) under both
+implementations and compares output, exit status and the resulting tree;
+then the rules, probe and prompter subcommands, in both the libfusebox
+and the fusebox-cli form.  The scratch tree is under HOME, since the fuse
+rung leaves /tmp native.  ptycmp.py drives the terminal side through a
+pty in eleven scenarios: each prompter against each exec in both rungs
+(questions, y, n, Ctrl-C), the prompter's peer check, run's inner pty
+(window size and resize, keys, answers) and its /dev/tty and no-terminal
+cases.
+
+Results on the development host (RHEL 9, kernel 5.14, no Landlock): all
+109 cmp.sh cases agree with RUNGS="seccomp fuse landlock" (landlock
+refusing in both), with the glibc and with the static musl build; the
+fuse cases also agree under LVSB_BWRAP=1; all eleven ptycmp.py scenarios
+agree, also with the static build under bwrap.  The Python suite
+(tests/test_libfusebox.py) passes 15 of 15 with FUSEBOX_BIN set to the C
+binary.
+
 
 Performance
 -----------
