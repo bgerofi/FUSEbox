@@ -20,7 +20,9 @@ stdlib + ctypes, Python 3.6+, Linux 5.2+, unprivileged user namespaces.
 import argparse
 import ctypes
 import errno
+import fcntl
 import glob
+import itertools
 import json
 import os
 import re
@@ -42,6 +44,9 @@ from . import core as sb_core
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
 L = ctypes.c_long
+#: read(2) without Python's retry on EINTR, so WAKE_SIG can stop a reader.
+raw_read = ctypes.CFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, ctypes.c_void_p,
+                            ctypes.c_size_t, use_errno=True)(("read", libc))
 
 CLONE_NEWNS, CLONE_NEWUSER = 0x20000, 0x10000000
 MS_NOSUID, MS_NODEV, MS_REC, MS_SLAVE = 0x2, 0x4, 0x4000, 0x80000
@@ -69,6 +74,11 @@ RENAME_EXCHANGE = 2
 NS = 10 ** 9
 M64 = (1 << 64) - 1
 LINGER = 10
+#: Wakes a reader thread blocked in read() on /dev/fuse (MTGate.shut).
+WAKE_SIG = signal.SIGRTMIN + 4
+#: Another fd on a FUSE connection, with its own list of calls in flight.
+FUSE_DEV_IOC_CLONE = 0x8004e500
+MAX_READERS = 64
 
 # FUSE protocol (include/uapi/linux/fuse.h), negotiated at 7.31
 OPNAMES = {
@@ -187,9 +197,11 @@ def fatal_pending(tid):
 
 
 class Park(Exception):
-    def __init__(self, key):
+    """parked: the raiser has parked the call already (MTGatekeeper)."""
+
+    def __init__(self, key, parked=False):
         Exception.__init__(self)
-        self.key = key
+        self.key, self.parked = key, parked
 
 
 class Gatekeeper(object):
@@ -298,7 +310,7 @@ class Gate(object):
         self.nodes = {1: [root, 1 << 60, key]}
         self.bykey = {key: 1}
         self.next_nid = 2
-        self.files, self.dirs, self.next_fh = {}, {}, 1
+        self.files, self.dirs, self.fhs = {}, {}, itertools.count(1)
         self.probe_name = None
         self.buf = bytearray(MAX_WRITE + 8192)
         self.mv = memoryview(self.buf)
@@ -364,7 +376,8 @@ class Gate(object):
                 self.srv.hdr = h
                 fn(h, body)
         except Park as p:
-            self.srv.park(p.key, self, h, bytes(body))
+            if not p.parked:
+                self.srv.park(p.key, self, h, bytes(body))
         except OSError as e:
             self.err(h[2], e.errno or errno.EIO)
         except Exception:
@@ -385,6 +398,21 @@ class Gate(object):
             os.write(self.fd, OUT_HDR.pack(16, -code, unique))
         except OSError:
             self.srv.lost += 1
+
+    def out(self):
+        """The fd the call being served was read from, which its reply
+        must go to (each fd keeps its own list of calls in flight)."""
+        return self.fd
+
+    def err_fd(self, fd, unique, code):
+        try:
+            os.write(fd, OUT_HDR.pack(16, -code, unique))
+        except OSError:
+            self.srv.lose()
+
+    def replay(self, fd, h, body):
+        """Serve a parked call again, its reply going to fd."""
+        self.handle(h, body)
 
     # -- nodes ------------------------------------------------------------
     def path(self, nid):
@@ -448,8 +476,7 @@ class Gate(object):
                           self.tns) + self.attr(st)
 
     def add_file(self, fd, wr):
-        fh = self.next_fh
-        self.next_fh += 1
+        fh = next(self.fhs)
         self.files[fh] = (fd, wr)
         return fh
 
@@ -721,8 +748,7 @@ class Gate(object):
                 else:
                     t = 0
                 ents.append((e.name, e.inode(), t))
-        fh = self.next_fh
-        self.next_fh += 1
+        fh = next(self.fhs)
         self.dirs[fh] = ents
         self.reply(h[2], OPEN_OUT.pack(fh, 0, 0))
 
@@ -773,6 +799,7 @@ class ExecGate(Gate):
         keep = set(OP[n] for n in self.OPS if n in OP)
         self.ops = dict((k, v) for k, v in self.ops.items() if k in keep)
         self.grants = {}
+        self.glock = threading.Lock()   # a reader and a replay (MTServer)
 
     def op_lookup(self, h, b):
         p = self.byname.get(bytes(b[:len(b) - 1])) if h[3] == 1 else None
@@ -793,12 +820,15 @@ class ExecGate(Gate):
             pid, now = h[6], time.time()
             if flags & FMODE_EXEC:
                 self.srv.policy.need("exec", p)
-                if len(self.grants) > 1024:
-                    self.grants = dict((k, g) for k, g in self.grants.items()
-                                       if g[1] > now)
-                self.grants[pid] = (h[3], now + self.GRANT_S)
+                with self.glock:
+                    if len(self.grants) > 1024:
+                        self.grants = dict((k, g)
+                                           for k, g in self.grants.items()
+                                           if g[1] > now)
+                    self.grants[pid] = (h[3], now + self.GRANT_S)
             else:
-                g = self.grants.pop(pid, None)
+                with self.glock:
+                    g = self.grants.pop(pid, None)
                 if g is None or g[0] != h[3] or g[1] < now:
                     raise OSError(errno.EACCES, "execute-only")
         fd = os.open(p, os.O_RDONLY | os.O_CLOEXEC)
@@ -812,6 +842,9 @@ class Server(object):
     #: sb_bwrap.MountNs when the gates were mounted from the host.
     mntns = None
     outsiders = 0
+
+    #: Whether loop() polls the gates' fds (not when readers serve them).
+    poll_gates = True
 
     def insider(self, pid):
         """Whether pid runs in the sandbox's mount namespace.  A gate
@@ -829,26 +862,38 @@ class Server(object):
             return False
         return (st.st_dev, st.st_ino) == want
 
+    #: The classes of the policy and of a gate (MTServer: several readers).
+    gate_cls = Gate
+    exec_cls = ExecGate
+    keeper_cls = Gatekeeper
+
     def __init__(self, o, pid, fds, ctl, broker, inos=None):
         self.o, self.pid, self.ctl = o, pid, ctl
-        self.policy = Gatekeeper(self, broker, bool(o.ask_read),
-                                 getattr(o, "ro_fuse", ()))
+        self.policy = self.keeper_cls(self, broker, bool(o.ask_read),
+                                      getattr(o, "ro_fuse", ()))
         self.cur, self.hdr, self.parked_at = frozenset(), None, {}
         self.inos = set() if inos is None else inos
         self.count, self.lost, self.eintr = {}, 0, 0
         self.pending, self.questions, self.answers = {}, [], []
         self.intr = []
+        #: Guards pending, parked_at, questions, intr and eintr when
+        #: several readers serve the gates.
+        self.plock = threading.Lock()
         self.ans_r, self.ans_w = os.pipe()
         self.status = self.t_end = self.t_ready = None
         self.fmode_exec = None
         self.exec_fallback = False
         self.no_fmode_exec = bool(os.environ.get("LVSB_NO_FMODE_EXEC"))
-        self.gates = [Gate(self, fd, root) for fd, root in zip(fds, o.fuse)]
+        self.gates = [self.gate_cls(self, fd, root)
+                      for fd, root in zip(fds, o.fuse)]
         if self.gates and getattr(o, "exec_probe", None):
             self.gates[0].probe_name = o.exec_probe
         files = getattr(o, "exec_files", None)
         if files and len(fds) > len(o.fuse):
-            self.gates.append(ExecGate(self, fds[len(o.fuse)], files))
+            self.gates.append(self.exec_cls(self, fds[len(o.fuse)], files))
+
+    def lose(self):
+        self.lost += 1
 
     def record_exec_probe(self, has_flag):
         self.fmode_exec = has_flag
@@ -863,7 +908,7 @@ class Server(object):
         self.inos.add((st.st_dev, st.st_ino))
 
     def park(self, key, gate, h, body):
-        rec = (gate, h, body, self.cur)
+        rec = (gate, h, body, self.cur, gate.out())
         waiters = self.pending.get(key)
         if waiters is not None:
             waiters.append(rec)
@@ -887,52 +932,67 @@ class Server(object):
         os.read(self.ans_r, 4096)
         while self.answers:
             key, yes = self.answers.pop(0)
-            waiters = self.pending.pop(key, [])
-            delay = time.time() - self.parked_at.pop(key, time.time())
+            with self.plock:
+                waiters = self.pending.pop(key, [])
+                delay = time.time() - self.parked_at.pop(key, time.time())
+                for rec in waiters:
+                    self.intr = [x for x in self.intr if not (
+                        x[0] is rec[0] and x[1] == rec[1][2])]
             if not self.o.quiet:
                 log("ANSWER %s %s -> %s after %.2f s; %d parked call(s) %s" % (
                     key[0],
                     show(key[1]), "yes" if yes else "no", delay,
                     len(waiters), "continue" if yes else "get EACCES"))
-            for gate, h, body, ok in waiters:
-                self.intr = [x for x in self.intr
-                             if not (x[0] is gate and x[1] == h[2])]
+            for gate, h, body, ok, fd in waiters:
                 if not gate.open:
                     continue
                 if yes:
                     self.cur = ok | frozenset([key])
                     try:
-                        gate.handle(h, memoryview(body))
+                        gate.replay(fd, h, memoryview(body))
                     finally:
                         self.cur = frozenset()
                 else:
-                    gate.err(h[2], errno.EACCES)
+                    gate.err_fd(fd, h[2], errno.EACCES)
 
     def interrupt(self, gate, unique):
+        with self.plock:
+            if not self.intr_parked(gate, unique):
+                self.early_intr(gate, unique)
+
+    def intr_parked(self, gate, unique):
+        """With plock held: whether the interrupted call is parked; if so
+        it is watched (check_intr)."""
         for key, waiters in self.pending.items():
             for rec in waiters:
                 if rec[0] is gate and rec[1][2] == unique:
-                    self.intr.append((gate, unique, rec[1][6], key))
+                    self.intr.append((gate, unique, rec[1][6], key, rec[4]))
                     self.check_intr()
-                    return
+                    return True
+        return False
+
+    def early_intr(self, gate, unique):
+        """One reader reads a call before its interrupt, so a call parked
+        nowhere has been answered: nothing to do."""
 
     def check_intr(self):
         """A signal reached a parked caller.  A fatal one ends the call with
         EINTR so the process can die; a handled one keeps it parked (the
         handler runs once the call returns), like a slow disk would."""
         keep = []
-        for gate, unique, tid, key in self.intr:
+        for x in self.intr:
+            gate, unique, tid, key, fd = x
             if fatal_pending(tid):
                 waiters = self.pending.get(key, [])
                 waiters[:] = [r for r in waiters
                               if not (r[0] is gate and r[1][2] == unique)]
-                gate.err(unique, errno.EINTR)
+                gate.err_fd(fd, unique, errno.EINTR)
                 self.eintr += 1
                 if not self.o.quiet:
                     log("EINTR  pid %d: fatal signal while parked; "
                         "question stays open" % tid)
             else:
-                keep.append((gate, unique, tid, key))
+                keep.append(x)
         self.intr = keep
 
     def reap(self):
@@ -941,10 +1001,13 @@ class Server(object):
             if pid:
                 self.status, self.t_end = st, time.time()
 
+    def live(self):
+        return [g for g in self.gates if g.open]
+
     def loop(self, sig_r):
         deadline = None
         while True:
-            live = [g for g in self.gates if g.open]
+            live = self.live()
             if self.status is not None:
                 if not live:
                     break
@@ -956,7 +1019,8 @@ class Server(object):
                     for g in live:
                         g.close()
                     break
-            rl = [g.fd for g in live] + [self.ans_r, sig_r]
+            rl = [g.fd for g in live if self.poll_gates]
+            rl += [self.ans_r, sig_r]
             if self.ctl is not None:
                 rl.append(self.ctl.fileno())
             tmo = 0.25 if (self.intr or self.status is not None) else None
@@ -986,9 +1050,292 @@ class Server(object):
                     self.ctl.close()
                     self.ctl = None
             if self.intr:
-                self.check_intr()
+                with self.plock:
+                    self.check_intr()
             if self.status is None:
                 self.reap()
+
+
+# -- several readers per gate (--fuse-threads) ----------------------------
+class ReaderState(threading.local):
+    """Per thread: the fd the call being served came from, the keys
+    approved for a replayed call, and the call's header, body and gate."""
+    fd = -1
+    cur = frozenset()
+    hdr = None
+    gate = None
+    body = b""
+
+
+class MTGatekeeper(Gatekeeper):
+    """need() for several readers.  The check for an open question, the
+    question and the park are one step under plock, so an answer (on the
+    control thread) cannot come in between and leave the call parked for
+    good.  The policy is consulted first, outside the lock: an allowed
+    call takes no lock, even with a question open for it."""
+
+    def need(self, kind, p, fresh=False):
+        srv = self.srv
+        tl = srv.tl
+        key = (kind, p)
+        if key in tl.cur:
+            return
+        d = self.broker.policy.decide(kind, p, fresh)
+        if d == sb_core.ALLOW:
+            return
+        with srv.plock:
+            if key not in srv.pending:
+                info = None
+                if d != sb_core.DENY:
+                    h = tl.hdr
+                    info = sb_core.proc_info(h[6])
+                    info["op"] = OPNAMES.get(h[1], str(h[1]))
+                r = self.broker.request(kind, p, info, fresh=fresh,
+                                        cb=lambda ok: srv.answered(key, ok))
+                if r is True:
+                    return
+                if r is False:
+                    raise OSError(errno.EACCES, "denied")
+            srv.park(key, tl.gate, tl.hdr, bytes(tl.body))
+        raise Park(key, True)
+
+
+class Reader(object):
+    """One reader thread of an MTGate, and the fd it reads."""
+
+    def __init__(self, fd):
+        self.fd, self.done, self.th = fd, False, None
+        self.lock = threading.Lock()
+
+
+class MTGate(Gate):
+    """A gate served by o.fuse_threads readers, each blocked in read() on
+    its own clone of the connection's fd (the kernel wakes one reader per
+    call); the node tables take a lock.  A reply goes to the fd its call
+    came from."""
+
+    def __init__(self, srv, fd, root):
+        Gate.__init__(self, srv, fd, root)
+        os.set_blocking(fd, True)
+        self.tl = srv.tl
+        self.lock = threading.Lock()
+        self.stop = self.exited = False
+        self.readers = []
+        self.spare = []         # clones the child made (build_view)
+
+    def reply(self, unique, *parts):
+        n = 16
+        for p in parts:
+            n += len(p)
+        try:
+            os.writev(self.tl.fd, (OUT_HDR.pack(n, 0, unique),) + parts)
+        except OSError:
+            self.srv.lose()
+
+    def err(self, unique, code):
+        self.err_fd(self.tl.fd, unique, code)
+
+    def out(self):
+        return self.tl.fd
+
+    def replay(self, fd, h, body):
+        self.tl.fd = fd
+        self.handle(h, body)
+
+    def handle(self, h, body):
+        tl = self.tl
+        tl.gate, tl.body = self, body
+        Gate.handle(self, h, body)
+
+    def remember(self, p, st):
+        with self.lock:
+            return Gate.remember(self, p, st)
+
+    def forget(self, nid, k):
+        with self.lock:
+            Gate.forget(self, nid, k)
+
+    def drop_key(self, st, p):
+        with self.lock:
+            Gate.drop_key(self, st, p)
+
+    def moved(self, a, b, exchange):
+        with self.lock:
+            Gate.moved(self, a, b, exchange)
+
+    def clone(self):
+        """Another fd on this connection: one the child cloned, else a
+        clone made here (works only in the opener's user namespace, as
+        under bwrap); failing that, readers share the gate's own."""
+        if self.spare:
+            return self.spare.pop()
+        try:
+            fd = os.open("/dev/fuse", os.O_RDWR | os.O_CLOEXEC)
+        except OSError as e:
+            why = e
+        else:
+            try:
+                fcntl.ioctl(fd, FUSE_DEV_IOC_CLONE, struct.pack("I", self.fd))
+                return fd
+            except OSError as e:
+                os.close(fd)
+                why = e
+        if not self.srv.o.quiet:
+            log("%s: no clone of /dev/fuse (%s); readers share its fd" % (
+                show(self.root), why))
+        return self.fd
+
+    def start(self, n):
+        for k in range(n):
+            r = Reader(self.clone() if k else self.fd)
+            r.th = threading.Thread(target=self.serve, args=(r,))
+            r.th.daemon = True
+            try:
+                r.th.start()
+            except RuntimeError as e:
+                log("%s: cannot start reader %d: %s" % (
+                    show(self.root), k + 1, e))
+                if r.fd != self.fd:
+                    os.close(r.fd)
+                continue
+            self.readers.append(r)
+        if not self.readers:
+            self.exited = True
+
+    def serve(self, r):
+        """A reader: one call at a time from r.fd, until the mount goes away
+        (ENODEV) or close() stops it.  read() goes through ctypes, as
+        os.read retries on EINTR and would not let WAKE_SIG stop it."""
+        tl = self.tl
+        tl.fd = fd = r.fd
+        cnt = {}
+        buf = bytearray(MAX_WRITE + 8192)
+        mv = memoryview(buf)
+        cbuf = (ctypes.c_char * len(buf)).from_buffer(buf)
+        addr, size = ctypes.addressof(cbuf), len(buf)
+        try:
+            while not self.stop:
+                n = raw_read(fd, addr, size)
+                if n < 0:
+                    e = ctypes.get_errno()
+                    if e in (errno.EINTR, errno.ENOENT, errno.EAGAIN):
+                        continue
+                    if e not in (errno.ENODEV, errno.ECONNABORTED):
+                        log("%s: read: %s" % (show(self.root),
+                                              os.strerror(e)))
+                    break
+                if n == 0:
+                    break
+                if n < 40:
+                    continue
+                h = IN_HDR.unpack_from(buf, 0)
+                op = h[1]
+                cnt[op] = cnt.get(op, 0) + 1
+                self.handle(h, mv[40:n])
+        except Exception:
+            traceback.print_exc()
+        finally:
+            with r.lock:
+                r.done = True
+            srv = self.srv
+            with srv.plock:
+                for op, k in cnt.items():
+                    srv.count[op] = srv.count.get(op, 0) + k
+            self.exited = True
+            try:
+                os.write(srv.ans_w, b"x")
+            except OSError:
+                pass
+
+    def close(self):
+        """Stops the readers, then closes the gate.  A reader blocks in
+        read() until a call or the unmount, so a signal wakes it, sent again
+        until it is out (one that came just before the read is lost)."""
+        self.stop = True
+        for r in self.readers:
+            while r.th.is_alive():
+                with r.lock:
+                    if not r.done:
+                        signal.pthread_kill(r.th.ident, WAKE_SIG)
+                r.th.join(0.01)
+        for r in self.readers:
+            if r.fd != self.fd:
+                os.close(r.fd)
+        self.readers = []
+        for fd in self.spare:
+            os.close(fd)
+        self.spare = []
+        Gate.close(self)
+
+
+class MTExecGate(ExecGate, MTGate):
+    """The execute-only gate under MTServer.  One reader serves it: it
+    sees only the opens of a few programs."""
+
+
+class MTServer(Server):
+    """Serves each gate with o.fuse_threads readers (MTGate); this thread
+    keeps the rest: answers and their replays, interrupted waits and the
+    end.  Needs a handler for WAKE_SIG (run() installs one)."""
+    gate_cls = MTGate
+    exec_cls = MTExecGate
+    keeper_cls = MTGatekeeper
+    poll_gates = False
+    cur = property(lambda s: s.tl.cur, lambda s, v: setattr(s.tl, "cur", v))
+    hdr = property(lambda s: s.tl.hdr, lambda s, v: setattr(s.tl, "hdr", v))
+    EARLY_MAX, EARLY_S = 64, 5.0
+
+    def __init__(self, *a, **kw):
+        self.tl = ReaderState()
+        self.early = []
+        self.slock = threading.Lock()
+        Server.__init__(self, *a, **kw)
+
+    def lose(self):
+        with self.slock:
+            self.lost += 1
+
+    def park(self, key, gate, h, body):
+        """With plock held (MTGatekeeper.need)."""
+        Server.park(self, key, gate, h, body)
+        for i, x in enumerate(self.early):
+            if x[0] is gate and x[1] == h[2]:
+                del self.early[i]
+                self.intr_parked(gate, h[2])
+                break
+
+    def early_intr(self, gate, unique):
+        """The call may be about to park on another reader, whose park()
+        looks here."""
+        now = time.time()
+        keep = [x for x in self.early if now - x[2] < self.EARLY_S]
+        self.early = keep[-(self.EARLY_MAX - 1):] + [(gate, unique, now)]
+
+    def live(self):
+        """A gate whose reader ended (the mount is gone, or reading failed)
+        is closed."""
+        live = []
+        for g in self.gates:
+            if g.open and g.exited:
+                g.close()
+            elif g.open:
+                live.append(g)
+        return live
+
+    def loop(self, sig_r):
+        n = max(1, int(getattr(self.o, "fuse_threads", 1)))
+        for g in self.gates:
+            g.start(1 if isinstance(g, ExecGate) else n)
+        try:
+            Server.loop(self, sig_r)
+        finally:
+            for g in self.gates:
+                if g.open:
+                    g.close()
+
+
+def on_wake(sig, frame):
+    """WAKE_SIG only interrupts a reader's read()."""
 
 
 # -- the view (built by the child) ----------------------------------------
@@ -1259,9 +1606,25 @@ def build_view(o, sock):
                 (fd, uid, gid))
         chk(libc.mount(b"fusegate", d, b"fuse", L(MS_NOSUID | MS_NODEV),
                        opts.encode()), "mount fuse " + show(d))
+        # The server's readers each want an fd on this connection, and the
+        # kernel clones one only for an opener in the user namespace of the
+        # first: so here, sent along with it.
+        fds = [fd]
+        while len(fds) < min(getattr(o, "fuse_threads", 1), MAX_READERS):
+            try:
+                c = os.open("/dev/fuse", os.O_RDWR | os.O_CLOEXEC)
+            except OSError:
+                break
+            try:
+                fcntl.ioctl(c, FUSE_DEV_IOC_CLONE, struct.pack("I", fd))
+            except OSError:
+                os.close(c)
+                break
+            fds.append(c)
         sock.sendmsg([b"F"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
-                               struct.pack("i", fd))])
-        os.close(fd)
+                               struct.pack("%di" % len(fds), *fds))])
+        for c in fds:
+            os.close(c)
     xclones = []
     if getattr(o, "exec_files", None):
         xclones = exec_gate(o, sock, uid, gid)
@@ -1511,6 +1874,7 @@ class View(object):
     ro, ttl, wb, stats, label, none = True, 1.0, False, None, None, False
     answer, ask_delay, say_rules = "no", 0.0, []
     exec_files, fresh_since, trap_exec, exec_probe = (), None, True, None
+    fuse_threads = 1
 
 
 def r1_view(opts):
@@ -1547,6 +1911,8 @@ def r1_view(opts):
     o.natives = [(d, d) for d in scratch if not any(under(d, f) for f in fuse)]
     o.quiet = not opts.verbose
     o.ask_read = False
+    o.fuse_threads = min(MAX_READERS,
+                         max(1, getattr(opts, "fuse_threads", 1) or 1))
     return o
 
 
@@ -1606,25 +1972,38 @@ def _serve(o, src, broker, inos, sig_r, box, ns=None):
     binds, resolve through the gates.  ns: Server.mntns."""
     want = len(o.fuse) + (1 if getattr(o, "exec_files", None) else 0)
     if isinstance(src, list):
-        fds = src
+        fds, spares = src, [[] for _ in src]
     else:
-        fds = []
+        fds, spares = [], []    # each gate's fd, then the child's clones
         try:
             while len(fds) < want:
-                msg, anc, _, _ = src.recvmsg(1, socket.CMSG_LEN(4))
+                msg, anc, _, _ = src.recvmsg(
+                    1, socket.CMSG_SPACE(4 * MAX_READERS))
                 if not msg:
                     break
+                got = []
                 for lvl, typ, data in anc:
                     if lvl == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
-                        fds.append(struct.unpack("i", data[:4])[0])
+                        n = len(data) // 4
+                        got.extend(struct.unpack("%di" % n, data[:4 * n]))
+                if got:
+                    fds.append(got[0])
+                    spares.append(list(got[1:]))
         except OSError:
             pass
         src.close()
     if len(fds) != want:
-        for fd in fds:
+        for fd in fds + [c for sp in spares for c in sp]:
             os.close(fd)
         return
-    srv = Server(o, None, fds, None, broker, inos)
+    cls = MTServer if o.fuse_threads > 1 else Server
+    srv = cls(o, None, fds, None, broker, inos)
+    for g, sp in zip(srv.gates, spares):
+        if cls is MTServer:
+            g.spare = sp
+        else:
+            for c in sp:
+                os.close(c)
     srv.mntns = ns
     box.append(srv)
     srv.loop(sig_r)
@@ -1687,6 +2066,13 @@ def run(opts, broker):
     else:
         src, fb = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     sig_r, sig_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    old_wake = None
+    if o.fuse_threads > 1:
+        try:
+            old_wake = signal.signal(WAKE_SIG, on_wake)
+        except ValueError:          # not the main thread
+            log("--fuse-threads needs the main thread; one reader per gate")
+            o.fuse_threads = 1
     box = []
     t = threading.Thread(target=_serve, args=(
         o, src, broker, inos, sig_r, box, bw and bw.ns))
@@ -1738,6 +2124,9 @@ def run(opts, broker):
         box[0].t_end = time.time()
     os.write(sig_w, b"x")
     t.join(LINGER + 1)
+    if o.fuse_threads > 1 and not t.is_alive():
+        signal.signal(WAKE_SIG, signal.SIG_DFL if old_wake is None
+                      else old_wake)
     if box and opts.verbose:
         s = box[0]
         log("ops %d, questions %d, lost %d, eintr %d, outsiders %d" % (

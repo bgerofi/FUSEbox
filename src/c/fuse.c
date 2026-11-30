@@ -21,6 +21,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/mount.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -227,10 +228,14 @@ typedef struct sshf { char *dst, *data; size_t n; } sshf;
 typedef struct view {
     strvec fuse, ro_fuse, natives;
     int quiet, ro, ask_read, private_pts;
+    int fuse_threads;            /* readers per gate, <= MAX_READERS */
     const char *argv0;
     sshf *ssh;
     int nssh;
 } view;
+
+/* Readers per gate at most: the fds of one gate go in one message. */
+#define MAX_READERS 64
 
 typedef struct node { char *path; int64_t nlookup; uint64_t dev, ino; } node;
 typedef struct ofile { int fd, wr; } ofile;
@@ -238,20 +243,45 @@ typedef struct dent { char *name; uint64_t ino; uint32_t type; } dent;
 typedef struct dlist { dent *v; size_t n, cap; } dlist;
 
 struct server;
+struct worker;
 typedef struct gate {
     struct server *srv;
     int fd, open;
     const char *root;
+    pthread_mutex_t lock;        /* the four maps and next_* */
     umap nodes, bykey, files, dirs;
     uint64_t next_nid, next_fh;
-    unsigned char *buf, *obuf;
+    struct worker *w;            /* its readers */
+    int nw, stop, exited;        /* stop, exited: atomic */
+    int *spare, nspare;          /* clones of fd the child made */
 } gate;
+
+/* The call a thread serves.  Its reply goes to the fd it was read from:
+ * the kernel looks a reply up among that fd's calls only. */
+typedef struct ctx {
+    int fd;
+    const struct fuse_in_header *h;
+    const unsigned char *b;
+    size_t n;
+    strvec cur;                  /* approved while replaying a call */
+    unsigned char *buf, *obuf;
+} ctx;
+
+static __thread ctx *T;
+
+typedef struct worker {
+    pthread_t th;
+    gate *g;
+    int fd, started, done;       /* done: atomic */
+    ctx c;
+} worker;
 
 /* A call waiting for the answer to its question; cur is what was already
  * approved while it was replayed. */
 typedef struct waiter {
     struct waiter *next;
     gate *g;
+    int fd;
     struct fuse_in_header h;
     unsigned char *body;
     size_t blen;
@@ -266,26 +296,29 @@ typedef struct pend {
 } pend;
 
 typedef struct answer { struct answer *next; char *key; int yes; } answer;
-typedef struct intr { gate *g; uint64_t unique; int tid; char *key; } intr;
+typedef struct intr { gate *g; uint64_t unique; int tid, fd; char *key; } intr;
+/* An INTERRUPT read before its call was parked by another reader. */
+typedef struct early { gate *g; uint64_t unique; double at; } early;
 
 typedef struct server {
     view *o;
     broker *b;
     gate *gates;
-    int ngates, started;
-    strvec cur;
-    const struct fuse_in_header *hdr;
-    char *park_key;
+    int ngates, started, nthreads;
+    pthread_mutex_t plock;       /* pending, intr, early, questions, eintr */
     pend *pending;
-    long ops, questions, lost, eintr;
+    long ops, questions, lost, eintr;   /* ops, lost: atomic */
     intr *intr;
     int nintr, capintr;
-    int ans_r, ans_w;
+    early *early;
+    int nearly;
+    int ans_r, ans_w;            /* answers; a reader ending */
     pthread_mutex_t alock;       /* answers, dead */
     answer *ahead, **atail;
     int dead, status_set;
     bw_launch *bw;               /* gates mounted from the host (bwrap) */
-    int outsiders;
+    int outsiders;               /* atomic */
+    ctx cc;                      /* the control thread's, for replays */
 } server;
 
 static const char *const OPN[] = {
@@ -305,7 +338,7 @@ static const char *const OPN[] = {
 
 static const char *opname(uint32_t op)
 {
-    static char num[16];         /* the server is one thread */
+    static __thread char num[16];
     if (op < sizeof OPN / sizeof *OPN && OPN[op])
         return OPN[op];
     snprintf(num, sizeof num, "%u", op);
@@ -329,8 +362,8 @@ static void reply_iov(gate *g, uint64_t unique, const struct iovec *iov,
     oh.unique = unique;
     v[0].iov_base = &oh;
     v[0].iov_len = sizeof oh;
-    if (!g->open || writev(g->fd, v, n + 1) < 0)
-        g->srv->lost++;
+    if (!g->open || writev(T->fd, v, n + 1) < 0)
+        __atomic_fetch_add(&g->srv->lost, 1, __ATOMIC_RELAXED);
 }
 
 static void reply(gate *g, uint64_t unique, const void *p, size_t n)
@@ -341,26 +374,42 @@ static void reply(gate *g, uint64_t unique, const void *p, size_t n)
     reply_iov(g, unique, &v, n ? 1 : 0);
 }
 
-static void gate_err(gate *g, uint64_t unique, int code)
+static void send_err(gate *g, int fd, uint64_t unique, int code)
 {
     struct fuse_out_header oh;
     oh.len = sizeof oh;
     oh.error = -code;
     oh.unique = unique;
-    if (!g->open || write(g->fd, &oh, sizeof oh) < 0)
-        g->srv->lost++;
+    if (!g->open || write(fd, &oh, sizeof oh) < 0)
+        __atomic_fetch_add(&g->srv->lost, 1, __ATOMIC_RELAXED);
+}
+
+static void gate_err(gate *g, uint64_t unique, int code)
+{
+    send_err(g, T->fd, unique, code);
 }
 
 /* ---- nodes ---- */
 
-static const char *gpath(gate *g, uint64_t nid)
+static void free_strp(char **p)
 {
+    free(*p);
+}
+
+/* A copy: another reader may rename or forget the node meanwhile. */
+static char *gpath(gate *g, uint64_t nid)
+{
+    pthread_mutex_lock(&g->lock);
     node *n = um_get(&g->nodes, nid, 0);
-    return n ? n->path : NULL;
+    char *p = n ? xstrdup(n->path) : NULL;
+    pthread_mutex_unlock(&g->lock);
+    return p;
 }
 
 static uint64_t remember(gate *g, const char *p, const struct stat *st)
 {
+    char *c = xstrdup(p);
+    pthread_mutex_lock(&g->lock);
     uint64_t nid = (uint64_t)(uintptr_t)um_get(&g->bykey, st->st_dev,
                                                st->st_ino);
     node *n = nid ? um_get(&g->nodes, nid, 0) : NULL;
@@ -372,10 +421,10 @@ static uint64_t remember(gate *g, const char *p, const struct stat *st)
         um_put(&g->nodes, nid, 0, n);
         um_put(&g->bykey, st->st_dev, st->st_ino, (void *)(uintptr_t)nid);
     }
-    char *c = xstrdup(p);
     free(n->path);
     n->path = c;
     n->nlookup++;
+    pthread_mutex_unlock(&g->lock);
     return nid;
 }
 
@@ -383,15 +432,18 @@ static void forget(gate *g, uint64_t nid, uint64_t k)
 {
     if (nid == 1)
         return;
+    pthread_mutex_lock(&g->lock);
     node *n = um_get(&g->nodes, nid, 0);
-    if (!n)
+    if (n)
+        n->nlookup -= (int64_t)k;
+    if (!n || n->nlookup > 0) {
+        pthread_mutex_unlock(&g->lock);
         return;
-    n->nlookup -= (int64_t)k;
-    if (n->nlookup > 0)
-        return;
+    }
     um_del(&g->nodes, nid, 0);
     if ((uint64_t)(uintptr_t)um_get(&g->bykey, n->dev, n->ino) == nid)
         um_del(&g->bykey, n->dev, n->ino);
+    pthread_mutex_unlock(&g->lock);
     free(n->path);
     free(n);
 }
@@ -402,16 +454,19 @@ static void drop_key(gate *g, const struct stat *st, const char *p)
 {
     if (!st || (st->st_nlink > 1 && !S_ISDIR(st->st_mode)))
         return;
+    pthread_mutex_lock(&g->lock);
     uint64_t nid = (uint64_t)(uintptr_t)um_get(&g->bykey, st->st_dev,
                                                st->st_ino);
     node *n = nid ? um_get(&g->nodes, nid, 0) : NULL;
     if (n && strcmp(n->path, p) == 0)
         um_del(&g->bykey, st->st_dev, st->st_ino);
+    pthread_mutex_unlock(&g->lock);
 }
 
 static void moved(gate *g, const char *a, const char *b, int exchange)
 {
     size_t la = strlen(a), lb = strlen(b);
+    pthread_mutex_lock(&g->lock);
     for (size_t i = 0; i < g->nodes.cap; i++)
         for (ment *e = g->nodes.t[i]; e; e = e->next) {
             node *n = e->v;
@@ -426,6 +481,7 @@ static void moved(gate *g, const char *a, const char *b, int exchange)
                 n->path = x;
             }
         }
+    pthread_mutex_unlock(&g->lock);
 }
 
 static void fill_attr(struct fuse_attr *a, const struct stat *st)
@@ -484,9 +540,21 @@ static uint64_t add_file(gate *g, int fd, int wr)
     ofile *f = xcalloc(1, sizeof *f);
     f->fd = fd;
     f->wr = wr;
+    pthread_mutex_lock(&g->lock);
     uint64_t fh = g->next_fh++;
     um_put(&g->files, fh, 0, f);
+    pthread_mutex_unlock(&g->lock);
     return fh;
+}
+
+/* The kernel sends no RELEASE while a call on the handle is in flight, so
+ * the file stays valid after the lock. */
+static ofile *file_of(gate *g, uint64_t fh)
+{
+    pthread_mutex_lock(&g->lock);
+    ofile *f = um_get(&g->files, fh, 0);
+    pthread_mutex_unlock(&g->lock);
+    return f;
 }
 
 /* A file the command wrote through the view: exec of it always asks
@@ -535,18 +603,18 @@ static void answered(void *arg, int allowed)
     }
 }
 
-/* 0: go on; an errno; or PARK with s->park_key set. */
+static void park(server *s, gate *g, char *key);
+
+/* 0: go on; an errno; or PARK: the call T serves waits under the question
+ * (on_answers replies to it).  Parking happens under plock together with
+ * the question, so an answer, however fast, finds its waiters. */
 static int need(gate *g, int kind, const char *p)
 {
     server *s = g->srv;
     char *key = xasprintf("%d%s", kind, p);
-    if (sv_has(&s->cur, key)) {
+    if (sv_has(&T->cur, key)) {
         free(key);
         return 0;
-    }
-    if (pend_find(s, key)) {
-        s->park_key = key;
-        return PARK;
     }
     int d = policy_decide(s->b->pol, kind, p, 0);
     if (d == D_ALLOW) {
@@ -555,24 +623,31 @@ static int need(gate *g, int kind, const char *p)
     }
     procinfo pi;
     int have = 0;
-    if (d != D_DENY && s->hdr) {
-        proc_info((int)s->hdr->pid, &pi);
-        pi.ri.op = opname(s->hdr->opcode);
+    if (d != D_DENY && T->h) {
+        proc_info((int)T->h->pid, &pi);
+        pi.ri.op = opname(T->h->opcode);
         have = 1;
     }
-    ansarg *a = xcalloc(1, sizeof *a);
-    a->s = s;
-    a->key = xstrdup(key);
-    int r = broker_request(s->b, kind, p, have ? &pi.ri : NULL, answered, a,
-                           0);
+    int r = R_PENDING;
+    pthread_mutex_lock(&s->plock);
+    if (!pend_find(s, key)) {
+        ansarg *a = xcalloc(1, sizeof *a);
+        a->s = s;
+        a->key = xstrdup(key);
+        r = broker_request(s->b, kind, p, have ? &pi.ri : NULL, answered,
+                           a, 0);
+        if (r != R_PENDING) {
+            free(a->key);
+            free(a);
+        }
+    }
+    if (r == R_PENDING)
+        park(s, g, key);
+    pthread_mutex_unlock(&s->plock);
     if (have)
         procinfo_free(&pi);
-    if (r == R_PENDING) {
-        s->park_key = key;
+    if (r == R_PENDING)
         return PARK;
-    }
-    free(a->key);
-    free(a);
     free(key);
     return r == R_ALLOW ? 0 : EACCES;
 }
@@ -610,7 +685,7 @@ typedef int (*opfn)(gate *g, const struct fuse_in_header *h,
 
 #define NEED(sz) do { if (n < (sz)) return EIO; } while (0)
 #define PATH(var, nid) \
-    const char *var = gpath(g, nid); \
+    char *var __attribute__((cleanup(free_strp))) = gpath(g, nid); \
     if (!var) \
         return ESTALE
 
@@ -704,7 +779,7 @@ static int op_getattr(gate *g, const struct fuse_in_header *h,
     NEED(sizeof in);
     memcpy(&in, b, sizeof in);
     ofile *f = (in.getattr_flags & FUSE_GETATTR_FH)
-                   ? um_get(&g->files, in.fh, 0) : NULL;
+                   ? file_of(g, in.fh) : NULL;
     struct stat st;
     if (f) {
         if (fstat(f->fd, &st) != 0)
@@ -739,7 +814,7 @@ static int op_setattr(gate *g, const struct fuse_in_header *h,
     NEED(sizeof in);
     memcpy(&in, b, sizeof in);
     PATH(p, h->nodeid);
-    ofile *f = (in.valid & FATTR_FH) ? um_get(&g->files, in.fh, 0) : NULL;
+    ofile *f = (in.valid & FATTR_FH) ? file_of(g, in.fh) : NULL;
     if (!(f && f->wr)) {
         int r = need_write(g, p);
         if (r)
@@ -782,10 +857,10 @@ static int op_readlink(gate *g, const struct fuse_in_header *h,
                        const unsigned char *b, size_t n)
 {
     PATH(p, h->nodeid);
-    ssize_t r = readlink(p, (char *)g->obuf, MAX_WRITE);
+    ssize_t r = readlink(p, (char *)T->obuf, MAX_WRITE);
     if (r < 0)
         return OSERR;
-    reply(g, h->unique, g->obuf, (size_t)r);
+    reply(g, h->unique, T->obuf, (size_t)r);
     return 0;
 }
 
@@ -1047,14 +1122,14 @@ static int op_read(gate *g, const struct fuse_in_header *h,
     uint32_t size;
     if (io_in(b, n, &fh, &off, &size))
         return EIO;
-    ofile *f = um_get(&g->files, fh, 0);
+    ofile *f = file_of(g, fh);
     if (!f)
         return EBADF;
     size_t want = size > MAX_WRITE ? MAX_WRITE : size;
-    ssize_t r = pread(f->fd, g->obuf, want, (off_t)off);
+    ssize_t r = pread(f->fd, T->obuf, want, (off_t)off);
     if (r < 0)
         return OSERR;
-    reply(g, h->unique, g->obuf, (size_t)r);
+    reply(g, h->unique, T->obuf, (size_t)r);
     return 0;
 }
 
@@ -1065,7 +1140,7 @@ static int op_write(gate *g, const struct fuse_in_header *h,
     uint32_t size;
     if (io_in(b, n, &fh, &off, &size) || n < sizeof(struct fuse_write_in))
         return EIO;
-    ofile *f = um_get(&g->files, fh, 0);
+    ofile *f = file_of(g, fh);
     if (!f)
         return EBADF;
     size_t have = n - sizeof(struct fuse_write_in);
@@ -1106,7 +1181,9 @@ static int op_release(gate *g, const struct fuse_in_header *h,
     uint64_t fh;
     NEED(8);
     memcpy(&fh, b, 8);
+    pthread_mutex_lock(&g->lock);
     ofile *f = um_del(&g->files, fh, 0);
+    pthread_mutex_unlock(&g->lock);
     if (f) {
         close(f->fd);
         free(f);
@@ -1128,7 +1205,7 @@ static int op_fsync(gate *g, const struct fuse_in_header *h,
     struct fuse_fsync_in in;
     NEED(sizeof in);
     memcpy(&in, b, sizeof in);
-    ofile *f = um_get(&g->files, in.fh, 0);
+    ofile *f = file_of(g, in.fh);
     if (!f)
         return EBADF;
     if (((in.fsync_flags & 1) ? fdatasync(f->fd) : fsync(f->fd)) != 0)
@@ -1195,8 +1272,10 @@ static int op_opendir(gate *g, const struct fuse_in_header *h,
                 t == DT_DIR || t == DT_LNK || t == DT_REG ? t : 0);
     }
     closedir(dh);
+    pthread_mutex_lock(&g->lock);
     uint64_t fh = g->next_fh++;
     um_put(&g->dirs, fh, 0, dl);
+    pthread_mutex_unlock(&g->lock);
     struct fuse_open_out o;
     memset(&o, 0, sizeof o);
     o.fh = fh;
@@ -1211,7 +1290,9 @@ static int op_readdir(gate *g, const struct fuse_in_header *h,
     uint32_t size;
     if (io_in(b, n, &fh, &off, &size))
         return EIO;
+    pthread_mutex_lock(&g->lock);
     dlist *dl = um_get(&g->dirs, fh, 0);
+    pthread_mutex_unlock(&g->lock);
     if (!dl)
         return EBADF;
     size_t cap = size > MAX_WRITE ? MAX_WRITE : size, used = 0;
@@ -1221,7 +1302,7 @@ static int op_readdir(gate *g, const struct fuse_in_header *h,
         size_t rl = (FUSE_NAME_OFFSET + nl + 7) & ~(size_t)7;
         if (used + rl > cap)
             break;
-        struct fuse_dirent *d = (struct fuse_dirent *)(void *)(g->obuf + used);
+        struct fuse_dirent *d = (struct fuse_dirent *)(void *)(T->obuf + used);
         d->ino = e->ino;
         d->off = i + 1;
         d->namelen = (uint32_t)nl;
@@ -1230,7 +1311,7 @@ static int op_readdir(gate *g, const struct fuse_in_header *h,
         memset(d->name + nl, 0, rl - FUSE_NAME_OFFSET - nl);
         used += rl;
     }
-    reply(g, h->unique, g->obuf, used);
+    reply(g, h->unique, T->obuf, used);
     return 0;
 }
 
@@ -1240,7 +1321,9 @@ static int op_releasedir(gate *g, const struct fuse_in_header *h,
     uint64_t fh;
     NEED(8);
     memcpy(&fh, b, 8);
+    pthread_mutex_lock(&g->lock);
     dlist *dl = um_del(&g->dirs, fh, 0);
+    pthread_mutex_unlock(&g->lock);
     if (dl)
         dl_free(dl);
     reply(g, h->unique, NULL, 0);
@@ -1297,10 +1380,6 @@ static opfn op_of(uint32_t op)
 
 /* ---- the server ---- */
 
-static void park(server *s, char *key, gate *g,
-                 const struct fuse_in_header *h, const unsigned char *b,
-                 size_t n);
-
 /* Ops on a file already open, and the ones the kernel sends of its own:
  * the caller check covers how a file is reached, not every use of it
  * (fuse.py NO_CALLER_CHECK). */
@@ -1342,7 +1421,7 @@ static void handle(gate *g, const struct fuse_in_header *h,
 {
     server *s = g->srv;
     if (s->bw && !no_caller_check(h->opcode) && !insider(s, h->pid)) {
-        s->outsiders++;
+        __atomic_fetch_add(&s->outsiders, 1, __ATOMIC_RELAXED);
         if (!s->o->quiet)
             flog("REFUSE %s by pid %u: not in the sandbox",
                  opname(h->opcode), h->pid);
@@ -1354,13 +1433,12 @@ static void handle(gate *g, const struct fuse_in_header *h,
         gate_err(g, h->unique, ENOSYS);
         return;
     }
-    s->hdr = h;
-    s->park_key = NULL;
+    T->h = h;
+    T->b = b;
+    T->n = n;
     errno = 0;
     int r = fn(g, h, b, n);
-    if (r == PARK)
-        park(s, s->park_key, g, h, b, n);
-    else if (r > 0)
+    if (r > 0)
         gate_err(g, h->unique, r);
 }
 
@@ -1384,66 +1462,175 @@ static void gate_init(gate *g, server *s, int fd, const char *root)
     um_put(&g->bykey, st.st_dev, st.st_ino, (void *)(uintptr_t)1);
     g->next_nid = 2;
     g->next_fh = 1;
-    g->buf = xmalloc(BUFSZ);
-    g->obuf = xmalloc(MAX_WRITE);
+    pthread_mutex_init(&g->lock, NULL);
+    /* Readers block in read(), where the kernel wakes one per call. */
     int fl = fcntl(fd, F_GETFL);
-    if (fl >= 0)
-        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    if (fl >= 0 && (fl & O_NONBLOCK))
+        fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
 }
 
+/* Once its readers are out (shut_gate). */
 static void gate_close(gate *g)
 {
     if (!g->open)
         return;
     g->open = 0;
+    for (int i = 0; i < g->nw; i++) {
+        worker *w = &g->w[i];
+        if (w->fd >= 0 && w->fd != g->fd)
+            close(w->fd);
+        free(w->c.buf);
+        free(w->c.obuf);
+    }
+    for (int i = 0; i < g->nspare; i++)
+        close(g->spare[i]);
+    free(g->spare);
+    g->spare = NULL;
+    g->nspare = 0;
     close(g->fd);
+    pthread_mutex_lock(&g->lock);
     for (size_t i = 0; i < g->files.cap; i++)
         for (ment *e = g->files.t[i]; e; e = e->next) {
             ofile *f = e->v;
             close(f->fd);
         }
+    pthread_mutex_unlock(&g->lock);
 }
 
-static void pump(gate *g)
+#define WAKE_SIG (SIGRTMIN + 4)
+
+static void on_wake(int sig)
 {
-    for (int i = 0; i < 256 && g->open; i++) {
-        ssize_t n = read(g->fd, g->buf, BUFSZ);
+    (void)sig;
+}
+
+/* A reader: one call at a time from its fd, until the mount goes away
+ * (ENODEV) or shut_gate stops it. */
+static void *worker_main(void *arg)
+{
+    worker *w = arg;
+    gate *g = w->g;
+    T = &w->c;
+    sigset_t ss;
+    sigemptyset(&ss);
+    sigaddset(&ss, WAKE_SIG);
+    pthread_sigmask(SIG_UNBLOCK, &ss, NULL);
+    while (!__atomic_load_n(&g->stop, __ATOMIC_ACQUIRE)) {
+        ssize_t n = read(w->fd, T->buf, BUFSZ);
         if (n < 0) {
             int e = errno;
-            if (e == EAGAIN)
-                return;
-            if (e == EINTR || e == ENOENT)
+            if (e == EINTR || e == ENOENT || e == EAGAIN)
                 continue;
             if (e != ENODEV && e != ECONNABORTED)
                 flog("%s: read: %s", g->root, strerror(e));
-            gate_close(g);
-            return;
+            break;
         }
-        if (n == 0) {
-            gate_close(g);
-            return;
-        }
+        if (n == 0)
+            break;
         if ((size_t)n < sizeof(struct fuse_in_header))
             continue;
         struct fuse_in_header h;
-        memcpy(&h, g->buf, sizeof h);
-        g->srv->ops++;
-        handle(g, &h, g->buf + sizeof h, (size_t)n - sizeof h);
+        memcpy(&h, T->buf, sizeof h);
+        __atomic_fetch_add(&g->srv->ops, 1, __ATOMIC_RELAXED);
+        handle(g, &h, T->buf + sizeof h, (size_t)n - sizeof h);
+    }
+    __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g->exited, 1, __ATOMIC_ACQ_REL);
+    if (write(g->srv->ans_w, "x", 1) < 0) {
+        /* full: a wakeup is pending anyway */
+    }
+    return NULL;
+}
+
+/* Another fd on g's connection, with its own list of calls in flight: one
+ * the child cloned (the kernel clones only for an opener in the same user
+ * namespace as the original's), else a clone made here; failing both,
+ * readers share the gate's fd. */
+static int clone_dev(gate *g)
+{
+    if (g->nspare > 0)
+        return g->spare[--g->nspare];
+    uint32_t src = (uint32_t)g->fd;
+    int fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+    if (fd >= 0 && ioctl(fd, FUSE_DEV_IOC_CLONE, &src) == 0)
+        return fd;
+    int e = errno;
+    if (fd >= 0)
+        close(fd);
+    if (!g->srv->o->quiet)
+        flog("%s: no clone of /dev/fuse (%s); readers share its fd",
+             g->root, strerror(e));
+    return g->fd;
+}
+
+static void start_workers(server *s)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_wake;     /* no SA_RESTART: read() returns EINTR */
+    sigemptyset(&sa.sa_mask);
+    sigaction(WAKE_SIG, &sa, NULL);
+    int n = s->nthreads > 1 ? s->nthreads : 1;
+    for (int i = 0; i < s->ngates; i++) {
+        gate *g = &s->gates[i];
+        g->w = xcalloc((size_t)n, sizeof *g->w);
+        g->nw = n;
+        int up = 0;
+        for (int k = 0; k < n; k++) {
+            worker *w = &g->w[k];
+            w->g = g;
+            w->fd = k ? clone_dev(g) : g->fd;
+            w->c.fd = w->fd;
+            w->c.buf = xmalloc(BUFSZ);
+            w->c.obuf = xmalloc(MAX_WRITE);
+            if (pthread_create(&w->th, NULL, worker_main, w) == 0) {
+                w->started = 1;
+                up++;
+            } else
+                flog("%s: cannot start reader %d", g->root, k + 1);
+        }
+        if (!up)
+            g->exited = 1;
     }
 }
 
-static void park(server *s, char *key, gate *g,
-                 const struct fuse_in_header *h, const unsigned char *b,
-                 size_t n)
+/* Stops g's readers and closes it.  A reader blocks in read() until a call
+ * or the unmount, so a signal wakes it, sent again until it is out (one
+ * that came just before the read would be lost). */
+static void shut_gate(gate *g)
 {
+    __atomic_store_n(&g->stop, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < g->nw; i++) {
+        worker *w = &g->w[i];
+        if (!w->started)
+            continue;
+        while (!__atomic_load_n(&w->done, __ATOMIC_ACQUIRE)) {
+            pthread_kill(w->th, WAKE_SIG);
+            poll(NULL, 0, 10);
+        }
+        pthread_join(w->th, NULL);
+        w->started = 0;
+    }
+    gate_close(g);
+}
+
+static void add_intr(server *s, gate *g, uint64_t unique, int tid, int fd,
+                     const char *key);
+static void check_intr(server *s);
+
+/* With plock held: the call T serves waits under key (taken over). */
+static void park(server *s, gate *g, char *key)
+{
+    const struct fuse_in_header *h = T->h;
     waiter *w = xcalloc(1, sizeof *w);
     w->g = g;
+    w->fd = T->fd;
     w->h = *h;
-    w->body = xmalloc(n ? n : 1);
-    memcpy(w->body, b, n);
-    w->blen = n;
-    for (size_t i = 0; i < s->cur.n; i++)
-        sv_push(&w->cur, s->cur.v[i]);
+    w->body = xmalloc(T->n ? T->n : 1);
+    memcpy(w->body, T->b, T->n);
+    w->blen = T->n;
+    for (size_t i = 0; i < T->cur.n; i++)
+        sv_push(&w->cur, T->cur.v[i]);
     pend *pd = pend_find(s, key);
     if (!pd) {
         pd = xcalloc(1, sizeof *pd);
@@ -1463,6 +1650,13 @@ static void park(server *s, char *key, gate *g,
     while (*wp)
         wp = &(*wp)->next;
     *wp = w;
+    for (int i = 0; i < s->nearly; i++)
+        if (s->early[i].g == g && s->early[i].unique == h->unique) {
+            s->early[i] = s->early[--s->nearly];
+            add_intr(s, g, h->unique, (int)h->pid, w->fd, pd->key);
+            check_intr(s);
+            break;
+        }
 }
 
 static void waiter_free(waiter *w)
@@ -1500,6 +1694,7 @@ static void on_answers(server *s)
         pthread_mutex_unlock(&s->alock);
         if (!a)
             break;
+        pthread_mutex_lock(&s->plock);
         pend *pd = NULL, **pp = &s->pending;
         while (*pp && strcmp((*pp)->key, a->key) != 0)
             pp = &(*pp)->next;
@@ -1508,8 +1703,11 @@ static void on_answers(server *s)
             *pp = pd->next;
         }
         int nw = 0;
-        for (waiter *w = pd ? pd->w : NULL; w; w = w->next)
+        for (waiter *w = pd ? pd->w : NULL; w; w = w->next) {
+            intr_drop(s, w->g, w->h.unique);
             nw++;
+        }
+        pthread_mutex_unlock(&s->plock);
         if (!s->o->quiet)
             flog("ANSWER %s %s -> %s after %.2f s; %d parked call(s) %s",
                  KIND_NAMES[a->key[0] - '0'], a->key + 1,
@@ -1518,17 +1716,17 @@ static void on_answers(server *s)
         waiter *w = pd ? pd->w : NULL;
         while (w) {
             waiter *nx = w->next;
-            intr_drop(s, w->g, w->h.unique);
             if (w->g->open) {
                 if (a->yes) {
-                    s->cur = w->cur;
+                    T->fd = w->fd;
+                    T->cur = w->cur;
                     memset(&w->cur, 0, sizeof w->cur);
-                    sv_push(&s->cur, a->key);
+                    sv_push(&T->cur, a->key);
                     handle(w->g, &w->h, w->body, w->blen);
-                    sv_free(&s->cur);
-                    memset(&s->cur, 0, sizeof s->cur);
+                    sv_free(&T->cur);
+                    memset(&T->cur, 0, sizeof T->cur);
                 } else
-                    gate_err(w->g, w->h.unique, EACCES);
+                    send_err(w->g, w->fd, w->h.unique, EACCES);
             }
             waiter_free(w);
             w = nx;
@@ -1589,6 +1787,7 @@ static int fatal_pending(int tid)
     return (all & ~ign & ~cgt & ~nonfatal) || (all & SIGBIT(SIGKILL));
 }
 
+/* With plock held. */
 static void check_intr(server *s)
 {
     int k = 0;
@@ -1610,7 +1809,7 @@ static void check_intr(server *s)
                     wp = &w->next;
             }
         }
-        gate_err(x->g, x->unique, EINTR);
+        send_err(x->g, x->fd, x->unique, EINTR);
         s->eintr++;
         if (!s->o->quiet)
             flog("EINTR  pid %d: fatal signal while parked; question stays "
@@ -1620,37 +1819,71 @@ static void check_intr(server *s)
     s->nintr = k;
 }
 
+static void add_intr(server *s, gate *g, uint64_t unique, int tid, int fd,
+                     const char *key)
+{
+    if (s->nintr == s->capintr) {
+        s->capintr = s->capintr ? s->capintr * 2 : 8;
+        s->intr = xrealloc(s->intr, (size_t)s->capintr * sizeof *s->intr);
+    }
+    intr *x = &s->intr[s->nintr++];
+    x->g = g;
+    x->unique = unique;
+    x->tid = tid;
+    x->fd = fd;
+    x->key = xstrdup(key);
+}
+
+#define EARLY_MAX 64
+#define EARLY_S 5.0
+
 static void srv_interrupt(server *s, gate *g, uint64_t unique)
 {
+    pthread_mutex_lock(&s->plock);
     for (pend *pd = s->pending; pd; pd = pd->next)
         for (waiter *w = pd->w; w; w = w->next)
             if (w->g == g && w->h.unique == unique) {
-                if (s->nintr == s->capintr) {
-                    s->capintr = s->capintr ? s->capintr * 2 : 8;
-                    s->intr = xrealloc(s->intr, (size_t)s->capintr *
-                                                    sizeof *s->intr);
-                }
-                intr *x = &s->intr[s->nintr++];
-                x->g = g;
-                x->unique = unique;
-                x->tid = (int)w->h.pid;
-                x->key = xstrdup(pd->key);
+                add_intr(s, g, unique, (int)w->h.pid, w->fd, pd->key);
                 check_intr(s);
+                pthread_mutex_unlock(&s->plock);
                 return;
             }
+    /* Not parked: done, running, or about to park on another reader,
+     * whose park() looks here. */
+    double now = now_wall();
+    int k = 0;
+    for (int i = 0; i < s->nearly; i++)
+        if (now - s->early[i].at < EARLY_S)
+            s->early[k++] = s->early[i];
+    s->nearly = k;
+    if (!s->early)
+        s->early = xcalloc(EARLY_MAX, sizeof *s->early);
+    if (s->nearly == EARLY_MAX)
+        s->early[0] = s->early[--s->nearly];
+    s->early[s->nearly].g = g;
+    s->early[s->nearly].unique = unique;
+    s->early[s->nearly++].at = now;
+    pthread_mutex_unlock(&s->plock);
 }
 
+/* The control thread: answers, interrupted waits, and the end.  The
+ * readers serve the gates. */
 static void srv_loop(server *s, int sig_r)
 {
     double deadline = 0;
     int armed = 0;
-    struct pollfd *pf = xcalloc((size_t)s->ngates + 2, sizeof *pf);
-    int *gi = xcalloc((size_t)s->ngates + 1, sizeof *gi);
     for (;;) {
         int nl = 0;
-        for (int i = 0; i < s->ngates; i++)
-            if (s->gates[i].open)
-                gi[nl++] = i;
+        for (int i = 0; i < s->ngates; i++) {
+            gate *g = &s->gates[i];
+            if (!g->open)
+                continue;
+            /* A reader ended: the mount is gone, or reading failed. */
+            if (__atomic_load_n(&g->exited, __ATOMIC_ACQUIRE))
+                shut_gate(g);
+            else
+                nl++;
+        }
         int done = __atomic_load_n(&s->status_set, __ATOMIC_ACQUIRE);
         if (done) {
             if (!nl)
@@ -1662,54 +1895,53 @@ static void srv_loop(server *s, int sig_r)
             } else if (now > deadline) {
                 flog("%d gate(s) still in use %d s after the command "
                      "exited; closing them", nl, LINGER);
-                for (int i = 0; i < nl; i++)
-                    gate_close(&s->gates[gi[i]]);
                 break;
             }
         }
-        for (int i = 0; i < nl; i++) {
-            pf[i].fd = s->gates[gi[i]].fd;
-            pf[i].events = POLLIN;
-            pf[i].revents = 0;
-        }
-        pf[nl].fd = s->ans_r;
-        pf[nl + 1].fd = sig_r;
-        pf[nl].events = pf[nl + 1].events = POLLIN;
-        pf[nl].revents = pf[nl + 1].revents = 0;
-        int tmo = (s->nintr || done) ? 250 : -1;
-        if (poll(pf, (nfds_t)nl + 2, tmo) < 0) {
+        struct pollfd pf[2];
+        pf[0].fd = s->ans_r;
+        pf[1].fd = sig_r;
+        pf[0].events = pf[1].events = POLLIN;
+        pf[0].revents = pf[1].revents = 0;
+        pthread_mutex_lock(&s->plock);
+        int waits = s->nintr;
+        pthread_mutex_unlock(&s->plock);
+        if (poll(pf, 2, (waits || done) ? 250 : -1) < 0) {
             if (errno == EINTR)
                 continue;
             flog("poll: %s", strerror(errno));
             break;
         }
-        if (pf[nl + 1].revents) {
+        if (pf[1].revents) {
             char b[512];
             while (read(sig_r, b, sizeof b) > 0)
                 ;
         }
-        for (int i = 0; i < nl; i++)
-            if (pf[i].revents)
-                pump(&s->gates[gi[i]]);
-        if (pf[nl].revents)
+        if (pf[0].revents)
             on_answers(s);
+        pthread_mutex_lock(&s->plock);
         if (s->nintr)
             check_intr(s);
+        pthread_mutex_unlock(&s->plock);
     }
-    free(pf);
-    free(gi);
+    for (int i = 0; i < s->ngates; i++)
+        shut_gate(&s->gates[i]);
 }
+
 
 typedef struct srvarg { server *s; int src, sig_r; int *fds; } srvarg;
 
-/* Takes one /dev/fuse fd per gate from the child (or as mounted on the
- * host, fds), then serves them. */
+/* Takes the /dev/fuse fds of each gate from the child, one message per
+ * gate: its fd, then clones of it for its other readers (or as mounted on
+ * the host, fds), then serves them. */
 static void *serve_main(void *arg)
 {
     srvarg *a = arg;
     server *s = a->s;
     int nf = (int)s->o->fuse.n, got = 0;
     int *fds = xcalloc((size_t)nf, sizeof *fds);
+    int **spare = xcalloc((size_t)nf, sizeof *spare);
+    int *nspare = xcalloc((size_t)nf, sizeof *nspare);
     if (a->fds) {
         memcpy(fds, a->fds, (size_t)nf * sizeof *fds);
         got = nf;
@@ -1719,7 +1951,7 @@ static void *serve_main(void *arg)
         struct iovec iov;
         union {
             struct cmsghdr h;
-            char buf[CMSG_SPACE(sizeof(int))];
+            char buf[CMSG_SPACE(MAX_READERS * sizeof(int))];
         } cm;
         struct msghdr mh;
         memset(&mh, 0, sizeof mh);
@@ -1734,25 +1966,51 @@ static void *serve_main(void *arg)
             continue;
         if (r <= 0)
             break;
-        /* One fd per message: the buffer has room for no second header. */
         struct cmsghdr *ch = CMSG_FIRSTHDR(&mh);
-        if (ch && ch->cmsg_level == SOL_SOCKET && ch->cmsg_type == SCM_RIGHTS
-            && got < nf)
-            memcpy(&fds[got++], CMSG_DATA(ch), sizeof(int));
+        if (!ch || ch->cmsg_level != SOL_SOCKET ||
+            ch->cmsg_type != SCM_RIGHTS)
+            continue;
+        int n = (int)((ch->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+        if (n < 1)
+            continue;
+        int v[MAX_READERS];
+        memcpy(v, CMSG_DATA(ch), (size_t)n * sizeof(int));
+        fds[got] = v[0];
+        if (n > 1) {
+            spare[got] = xmalloc((size_t)(n - 1) * sizeof(int));
+            memcpy(spare[got], v + 1, (size_t)(n - 1) * sizeof(int));
+            nspare[got] = n - 1;
+        }
+        got++;
     }
     if (!a->fds)
         close(a->src);
     if (got != nf) {
-        for (int i = 0; i < got; i++)
+        for (int i = 0; i < got; i++) {
             close(fds[i]);
+            for (int k = 0; k < nspare[i]; k++)
+                close(spare[i][k]);
+            free(spare[i]);
+        }
         free(fds);
+        free(spare);
+        free(nspare);
         return NULL;
     }
     s->gates = xcalloc((size_t)nf, sizeof *s->gates);
     s->ngates = nf;
-    for (int i = 0; i < nf; i++)
+    for (int i = 0; i < nf; i++) {
         gate_init(&s->gates[i], s, fds[i], s->o->fuse.v[i]);
+        s->gates[i].spare = spare[i];
+        s->gates[i].nspare = nspare[i];
+    }
     free(fds);
+    free(spare);
+    free(nspare);
+
+    T = &s->cc;
+    s->cc.obuf = xmalloc(MAX_WRITE);
+    start_workers(s);
     s->started = 1;
     srv_loop(s, a->sig_r);
     return NULL;
@@ -2290,13 +2548,14 @@ static void shadow_ssh(view *o)
     umount2("/tmp", MNT_DETACH);
 }
 
-static int send_fd(int sock, int fd)
+/* One message with n fds: a gate's, then its clones. */
+static int send_fds(int sock, const int *fds, int n)
 {
     char c = 'F';
     struct iovec iov;
     union {
         struct cmsghdr h;
-        char buf[CMSG_SPACE(sizeof(int))];
+        char buf[CMSG_SPACE(MAX_READERS * sizeof(int))];
     } cm;
     struct msghdr mh;
     memset(&cm, 0, sizeof cm);
@@ -2306,12 +2565,12 @@ static int send_fd(int sock, int fd)
     mh.msg_iov = &iov;
     mh.msg_iovlen = 1;
     mh.msg_control = cm.buf;
-    mh.msg_controllen = sizeof cm.buf;
+    mh.msg_controllen = CMSG_SPACE((size_t)n * sizeof(int));
     struct cmsghdr *ch = CMSG_FIRSTHDR(&mh);
     ch->cmsg_level = SOL_SOCKET;
     ch->cmsg_type = SCM_RIGHTS;
-    ch->cmsg_len = CMSG_LEN(sizeof(int));
-    memcpy(CMSG_DATA(ch), &fd, sizeof fd);
+    ch->cmsg_len = CMSG_LEN((size_t)n * sizeof(int));
+    memcpy(CMSG_DATA(ch), fds, (size_t)n * sizeof(int));
     return sendmsg(sock, &mh, 0) == 1 ? 0 : -1;
 }
 
@@ -2362,9 +2621,25 @@ static void build_view(view *o, int sock)
             snprintf(what, sizeof what, "mount fuse %s", d);
             vfail(a0, what);
         }
-        if (send_fd(sock, fd) != 0)
+        /* Clones for the other readers, made here: the kernel clones only
+         * for an opener in the user namespace that opened fd. */
+        int fds[MAX_READERS], n = 0;
+        uint32_t src = (uint32_t)fd;
+        fds[n++] = fd;
+        while (n < o->fuse_threads && n < MAX_READERS) {
+            int c = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+            if (c < 0)
+                break;
+            if (ioctl(c, FUSE_DEV_IOC_CLONE, &src) != 0) {
+                close(c);
+                break;
+            }
+            fds[n++] = c;
+        }
+        if (send_fds(sock, fds, n) != 0)
             vfail(a0, "send the fuse fd");
-        close(fd);
+        for (int k = 0; k < n; k++)
+            close(fds[k]);
     }
     for (size_t i = 0; i < nc; i++) {
         if (syscall(SYS_move_mount, clones[i], "", AT_FDCWD, o->natives.v[i],
@@ -2415,6 +2690,8 @@ int fuse_run(fbx_opts *opts, broker *b)
     }
     const char *via = r1_read_via(opts, &o->fuse);
     o->private_pts = opts->guard;
+    o->fuse_threads = opts->fuse_threads < 1 ? 1 :
+        opts->fuse_threads > MAX_READERS ? MAX_READERS : opts->fuse_threads;
     o->ask_read = !strcmp(via, "fuse");
     opts->trap_read = !strcmp(via, "seccomp");
     opts->gate_reads = opts->trap_read;
@@ -2483,6 +2760,8 @@ int fuse_run(fbx_opts *opts, broker *b)
     s->o = o;
     s->b = b;
     s->bw = bw;
+    s->nthreads = o->fuse_threads;
+    pthread_mutex_init(&s->plock, NULL);
     s->ans_r = ap[0];
     s->ans_w = ap[1];
     s->atail = &s->ahead;

@@ -126,6 +126,9 @@ def exec_parser(prog="libfusebox exec", default_rung="seccomp"):
                     action=sb_core.TrackStoreConstAction, const=False,
                     default=True)
     ap.add_argument("--threads", type=int, default=1)
+    ap.add_argument("--fuse-threads", type=int, default=1,
+                    help="R1: threads reading each FUSE gate (approval "
+                    "stays on one thread)")
     ap.add_argument("--fresh-since", type=float, default=None,
                     help="exec of a file changed (ctime) after this epoch "
                     "counts as written in the session (R1 default: start)")

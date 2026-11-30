@@ -69,8 +69,8 @@ static const char EXEC_OPTS[] =
     "exec:\n"
     "  --rung {auto,fuse,landlock,seccomp}  --mode {emulate,check,allow,none}\n"
     "  --trap-read  --no-guard  --read-via {auto,fuse,seccomp,landlock}\n"
-    "  --no-trap-exec  --threads N  --fresh-since T  -v/--verbose\n"
-    "  --stats FILE\n";
+    "  --no-trap-exec  --threads N  --fuse-threads N  --fresh-since T\n"
+    "  -v/--verbose  --stats FILE\n";
 
 const char *fbx_argv0 = "libfusebox";
 static const char *prog = "libfusebox exec";
@@ -214,6 +214,8 @@ static void parse_exec(fbx_opts *o, int argc, char **argv)
             o->explicit_ |= EX_TRAP_EXEC;
         } else if (opt_val(argc, argv, &i, "--threads", &v))
             o->threads = (int)num("--threads", v, 1);
+        else if (opt_val(argc, argv, &i, "--fuse-threads", &v))
+            o->fuse_threads = (int)num("--fuse-threads", v, 1);
         else if (opt_val(argc, argv, &i, "--fresh-since", &v))
             o->fresh_since = num("--fresh-since", v, 0);
         else if (!strcmp(a, "-v") || !strcmp(a, "--verbose"))

@@ -33,6 +33,7 @@ typedef struct fbx_opts {
     const char *stats_file;
     const char *mode;            /* emulate|check|allow|none */
     int threads, verbose, gate_reads;
+    int fuse_threads;            /* readers per fuse gate */
     int host_paths;              /* set by the fuse rung */
     const char *r1_launcher;     /* userns|bwrap; NULL: probe it */
     /* R2 check mode: whether Landlock lets the command do a checked

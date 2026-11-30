@@ -197,16 +197,18 @@ Threads: Python cannot use more of them.  With eight shells each running
 50 cats (par8-cat-x50), eight supervisor threads give py 0.911 (0.379 with
 one), c 0.120, py-fuse 0.143 and c-fuse 0.057: the GIL makes Python slower
 with more workers, C scales, and the fuse rung barely traps this work.
-Both fuse servers are one thread; untar-here with eight supervisor threads
-gives py-fuse 0.171 and c-fuse 0.078, as with one.
+Both fuse servers read requests with one thread by default (see
+--fuse-threads below); untar-here with eight supervisor threads gives
+py-fuse 0.171 and c-fuse 0.078, as with one.
 
     python3 bench/kbuild.py --src DIR [--out DIR] [--config FILE] [-t N]
         [--jobs 8,32,...] [--runs N] [--variants native,c-fuse,...]
 
 builds a Linux tree out of tree (into --out, emptied before every run)
 natively and under each implementation's seccomp and fuse rung with its
-default policy, at each -j; flex, bison and the libelf headers must be on
-PATH.  The build runs tools it has just compiled (fixdep, conf, objtool),
+default policy, at each -j; a fuse variant may name its FUSE readers,
+c-fuse:8 for --fuse-threads 8.  flex, bison and the libelf headers must be
+on PATH.  The build runs tools it has just compiled (fixdep, conf, objtool),
 and running a file written during the session is always asked, so an
 auto-prompter on --ask allows each such exec for its command (19 per
 build) and denies anything else.  Besides wall and CPU time it samples
@@ -235,3 +237,31 @@ which is why the sandbox raises its soft fd limit.  CPU time grows with
 -j even natively (SMT siblings share a core, turbo drops): native -j224
 takes 3036 s of CPU against 1353 s at -j32, so a sandbox that slows the
 build down shows less CPU than native at the same -j.
+
+Two changes since.  The OPEN reply sets FOPEN_NOFLUSH, so close() no
+longer sends a FLUSH that the server only acknowledged; that drops a
+fifth of all requests.  And --fuse-threads N gives each gate N threads
+that read requests, each from an fd of its own on the connection
+(FUSE_DEV_IOC_CLONE), while approval stays on one thread: a reader whose
+request must wait for an answer parks it and reads on.  The kernel clones
+such an fd only for an opener in the user namespace of the first, so the
+child, which opened /dev/fuse in its own namespace, clones N-1 after
+mounting and passes them along with it.  Two runs per cell, wall time in
+seconds:
+
+    -j    native   c:1   c:2   c:4   c:8  c:16  py:1  py:2
+    32      68.5  90.3  80.0  81.2  82.2  83.9  96.8   180
+    112     40.6  75.7  69.2  58.3  55.3  55.1   102   186
+    224     39.9  79.8  64.9  56.8  55.6  57.6   100   186
+
+In C four readers bring -j112 and -j224 from 1.9-2.0x native to 1.4x;
+more add CPU and no speed (the server's 46 s at N=1 grow to 165 s at 8
+and 335 s at 16, nearly all of it in the kernel).  No reader is then busy
+more than 40 % of a core: the limit is the kernel's, as all clones of a
+connection share one input queue and every request is a round trip
+through it.  At -j32 the build waits on those round trips rather than on
+the server (c:1 is 90 % busy in 3 % of samples), and readers do not help.
+Python's readers hold the GIL while they decode and answer, so two of them
+take 1.9 times as long as one (28 million context switches against 1.9);
+its default stays one reader.  c:1 varied by up to 17 s between runs on
+this shared host.

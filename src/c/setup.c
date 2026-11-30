@@ -20,6 +20,7 @@ void opts_init(fbx_opts *o)
     o->trap_exec = 1;
     o->mode = "emulate";
     o->threads = 1;
+    o->fuse_threads = 1;
     o->fresh_since = -1;
 }
 

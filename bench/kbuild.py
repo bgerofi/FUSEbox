@@ -4,8 +4,9 @@
 Builds the kernel tree --src out of tree into --out (emptied before every
 run, and the one --write directory) from --config (default: make
 defconfig, once) at each -j of --jobs, under each of --variants: native,
-then {c,py}-{seccomp,fuse}, the sandbox's default policy otherwise.  Both
-trees should be under HOME, which the fuse rung serves through FUSE.
+then {c,py}-{seccomp,fuse}, the sandbox's default policy otherwise; a
+fuse variant may name its FUSE readers, c-fuse:8 for --fuse-threads 8.
+Both trees should be under HOME, which the fuse rung serves through FUSE.
 
 The build runs tools it has just compiled (fixdep, conf, objtool), and
 running a file written during the session is always asked; no config
@@ -44,6 +45,20 @@ import perf  # noqa: E402
 
 TICK = os.sysconf("SC_CLK_TCK")
 VARIANTS = ["native", "c-seccomp", "c-fuse", "py-seccomp", "py-fuse"]
+
+
+def split_variant(v):
+    """c-fuse:8 -> ("c-fuse", 8); no count -> (v, None); a bad one: 0."""
+    base, sep, n = v.partition(":")
+    if not sep:
+        return base, None
+    return base, int(n) if n.isdigit() else 0
+
+
+def variant_ok(v):
+    base, n = split_variant(v)
+    return base in VARIANTS and (n is None or n > 0 and
+                                 base.endswith("-fuse"))
 
 
 class AutoPrompter(object):
@@ -109,6 +124,9 @@ class Sampler(object):
     def __init__(self, pid):
         self.pid = pid
         self.cpu = {}
+        self.ut = {}
+        self.st = {}
+        self.cs = {}
         self.fds = 0
         self.t = None
         self.hot = 0
@@ -132,6 +150,14 @@ class Sampler(object):
             except OSError:
                 continue
             cur[tid] = (int(v[11]) + int(v[12])) / TICK
+            self.ut[tid] = int(v[11]) / TICK
+            self.st[tid] = int(v[12]) / TICK
+            try:
+                with open("%s/%s/status" % (d, tid), "rb") as f:
+                    self.cs[tid] = sum(int(ln.split()[1]) for ln in f
+                                       if b"ctxt_switches:" in ln)
+            except (OSError, ValueError, IndexError):
+                pass
         if self.t is not None and cur and now > self.t:
             top = max((c - self.cpu.get(tid, 0.0)) / (now - self.t)
                       for tid, c in cur.items())
@@ -152,8 +178,14 @@ class Sampler(object):
     def stop(self):
         self.done.set()
         self.th.join()
-        return (max(self.cpu.values() or [0.0]), sum(self.cpu.values()),
-                self.fds, self.hot / self.n if self.n else 0.0)
+        return {"busiest_thread_s": max(self.cpu.values() or [0.0]),
+                "sandbox_cpu_s": sum(self.cpu.values()),
+                "sandbox_user_s": sum(self.ut.values()),
+                "sandbox_sys_s": sum(self.st.values()),
+                "sandbox_ctxsw": sum(self.cs.values()),
+                "sandbox_threads": len(self.cpu),
+                "peak_fds": self.fds,
+                "saturated": self.hot / self.n if self.n else 0.0}
 
 
 def make_argv(a, j):
@@ -170,11 +202,15 @@ def run_once(a, var, j, tmp, prompter):
         os.unlink(sf)
     argv = make_argv(a, j)
     if var != "native":
-        impl, rung = var.split("-")
+        base, nf = split_variant(var)
+        impl, rung = base.split("-")
         argv = ({"c": bench.C, "py": bench.PY}[impl]
                 + ["exec", "--rung", rung, "--write", a.out,
                    "--ask", "unix:" + prompter.path, "--stats", sf,
-                   "--threads", str(a.t), "--"] + argv)
+                   "--threads", str(a.t)]
+                + (["-v"] if a.verbose else [])
+                + (["--fuse-threads", str(nf)] if nf else [])
+                + ["--"] + argv)
     if (var, j) not in a.shown:
         a.shown.add((var, j))
         print("$ " + " ".join(argv), flush=True)
@@ -188,7 +224,7 @@ def run_once(a, var, j, tmp, prompter):
     _, status, ru = os.wait4(p.pid, 0)
     wall = time.monotonic() - t0
     p.returncode = os.waitstatus_to_exitcode(status)
-    busiest, own, fds, hot = smp.stop() if smp else (0.0, 0.0, 0, 0.0)
+    smp_r = smp.stop() if smp else {}
     asked = prompter.take()
     if p.returncode != 0 or not os.path.exists(
             os.path.join(a.out, "vmlinux")):
@@ -199,16 +235,18 @@ def run_once(a, var, j, tmp, prompter):
     if os.path.exists(sf):
         with open(sf) as f:
             stats = json.loads(f.read().splitlines()[-1])
-    return {"variant": var, "jobs": j, "wall_s": wall,
-            "cpu_s": ru.ru_utime + ru.ru_stime, "load1": load,
-            "busiest_thread_s": busiest, "sandbox_cpu_s": own,
-            "peak_fds": fds, "saturated": hot,
-            "questions": len(asked),
-            "exec_allowed": sum(1 for q in asked if q[3]),
-            "denied_asked": [q[:2] for q in asked if not q[3]],
-            "notifications": stats.get("notifications"),
-            "handler_s": stats.get("handler_s"),
-            "denied": stats.get("denied")}
+    r = {"variant": var, "jobs": j, "wall_s": wall,
+         "cpu_s": ru.ru_utime + ru.ru_stime, "load1": load,
+         "busiest_thread_s": 0.0, "sandbox_cpu_s": 0.0,
+         "peak_fds": 0, "saturated": 0.0,
+         "questions": len(asked),
+         "exec_allowed": sum(1 for q in asked if q[3]),
+         "denied_asked": [q[:2] for q in asked if not q[3]],
+         "notifications": stats.get("notifications"),
+         "handler_s": stats.get("handler_s"),
+         "denied": stats.get("denied")}
+    r.update(smp_r)
+    return r
 
 
 def show_run(r):
@@ -224,6 +262,11 @@ def show_run(r):
                  r["exec_allowed"]))
         if r["notifications"] is not None:
             s += ", %d notifications" % r["notifications"]
+        if "sandbox_sys_s" in r:
+            s += ("; sandbox user %.1f s, sys %.1f s, %d threads, %d"
+                  " context switches" % (
+                      r["sandbox_user_s"], r["sandbox_sys_s"],
+                      r["sandbox_threads"], r["sandbox_ctxsw"]))
     print(s, flush=True)
     for kind, path in r["denied_asked"]:
         print("  DENIED (asked): %s %s" % (kind, path), flush=True)
@@ -270,6 +313,8 @@ def main():
     ap.add_argument("--target", action="append", default=[],
                     help="make target (default: make's own)")
     ap.add_argument("-o", help="append one JSON line per run here")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="pass -v to the sandboxes (their own summary)")
     a = ap.parse_args()
     a.src = os.path.abspath(a.src)
     a.out = os.path.abspath(a.out or os.path.join(
@@ -278,10 +323,12 @@ def main():
     a.variants = a.variants.replace(",", " ").split()
     if not os.path.exists(os.path.join(a.src, "Kbuild")):
         ap.error("%s is not a kernel source tree" % a.src)
-    bad = [v for v in a.variants if v not in VARIANTS]
+    bad = [v for v in a.variants if not variant_ok(v)]
     if bad or "native" not in a.variants:
-        ap.error("variants are %s, native among them" % ",".join(VARIANTS))
-    a.variants = [v for v in VARIANTS if v in a.variants]
+        ap.error("variants are %s (a fuse one may end in :N), native"
+                 " among them" % ",".join(VARIANTS))
+    a.variants = sorted(set(a.variants), key=lambda v: (
+        VARIANTS.index(split_variant(v)[0]), split_variant(v)[1] or 0))
     if a.runs < 1 or not a.jobs or min(a.jobs) < 1:
         ap.error("--runs and --jobs must be positive")
     a.shown = set()
