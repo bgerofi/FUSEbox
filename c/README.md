@@ -130,6 +130,20 @@ binary.
 Performance
 -----------
 
+    python3 tests/perf.py [--reps N] [--runs N] [--rungs R,R] [-o FILE]
+
+measures at two levels and prints a table for each that sets native runs
+beside the Python and the C sandbox in each rung (default seccomp and
+fuse), every sandboxed cell with its multiple of native.  Syscall level:
+tests/sysbench.c (built with cc) times single operations, launched 50
+times per variant; mean and standard deviation per operation.  Tasks:
+bench.py's workloads below, 10 runs each; mean and standard deviation of
+the wall time of the whole launch.  A full run takes 1.5 minutes here.
+Trapped opens cost 23 us under Python and 13-15 us under C against 1 us
+native, mkdir+rmdir 63 and 41 us against 9 us; what the filter never
+traps (getpid, stat, pread, pwrite) stays at native speed, and FUSE adds
+8 to 11 us to a 4 KiB pwrite.
+
     python3 tests/bench.py [-n RUNS] [-t THREADS] [--fuse] [-o FILE.jsonl]
 
 runs each workload bare, under each implementation's seccomp rung with its
