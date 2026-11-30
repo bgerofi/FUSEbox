@@ -1,7 +1,9 @@
 # Build fusebox, the C port of libFUSEbox, into build/.
 #   make            dev build with the system cc (dynamic): build/fusebox
 #   make static     static x86_64 musl binary via zig cc: build/fusebox-x86_64
-#   make static-arm static aarch64 musl binary via zig cc (cross only)
+#   make static-arm static aarch64 musl binary via zig cc (cross only;
+#                   TODO: aarch64 support, every rung refuses there, see
+#                   src/c/README.md)
 #   make test       the Python suite against both implementations, then
 #                   tests/c/cmp.sh (C and Python must behave alike)
 #   make clean      remove build/

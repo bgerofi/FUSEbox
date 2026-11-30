@@ -124,7 +124,9 @@ int sc_build_filter(sc_prog *out, uint32_t action, int trap_exec,
 {
 #ifndef __x86_64__
     /* The syscall tables are x86_64 numbers; a filter built from them
-       elsewhere would kill the child at its first syscall. */
+       elsewhere would kill the child at its first syscall.
+       TODO: aarch64 support (tables, AUDIT_ARCH_AARCH64, *at-only
+       handlers); see src/c/README.md. */
     fbx_warn("the seccomp rung supports x86_64 only in this build");
     return -1;
 #endif

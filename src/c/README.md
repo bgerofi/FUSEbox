@@ -65,10 +65,13 @@ Known differences and gaps:
   message than Python's json module gives.
 - Paths are quoted as Python's repr quotes them, except that non-ASCII
   characters Python deems unprintable are not escaped.
-- The syscall tables are x86_64 only, as in libfusebox: an aarch64 build
-  compiles and runs the subcommands but refuses every rung, since all of
-  them use the seccomp filter.  The FUSE server is one thread, as is
-  Python's.
+- TODO: aarch64 support.  The syscall tables are x86_64 only, as in
+  libfusebox, so an aarch64 build (make static-arm) compiles and runs the
+  subcommands but refuses every rung, since all of them use the seccomp
+  filter.  It needs aarch64 syscall numbers and AUDIT_ARCH in
+  sc_filter.c, and handlers for the *at-only calls (aarch64 has no open,
+  stat, mkdir and the like), then a run on aarch64 hardware.
+- The FUSE server is one thread, as is Python's.
 
 Building
 --------
@@ -77,7 +80,7 @@ From the top of the repository (the Makefile is there):
 
     make                 # build/fusebox, gcc -O2 -g, dynamic glibc
     make static ZIG=...  # build/fusebox-x86_64, static musl via zig cc
-    make static-arm ZIG=...  # build/fusebox-aarch64 (see above)
+    make static-arm ZIG=...  # build/fusebox-aarch64 (no rung yet: TODO)
     make test            # tests/python against both, then tests/c/cmp.sh
 
 ZIG is a command that runs zig, for example "python3 -m ziglang" with the
