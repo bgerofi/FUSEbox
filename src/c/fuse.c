@@ -40,6 +40,13 @@
 #define TTL_S 1                  /* entry and attribute cache, s */
 #define TTL_NS 0
 #define PARK (-1)                /* an op's "wait for the answer" */
+/* FLUSH would only be acknowledged, yet costs a round trip and an inode
+ * lock in the kernel on every close: FOPEN_NOFLUSH (7.35) spares both, and
+ * an older kernel turns FLUSH off for the connection on ENOSYS. */
+#ifndef FOPEN_NOFLUSH
+#define FOPEN_NOFLUSH (1 << 5)
+#endif
+#define OPEN_FLAGS (FOPEN_KEEP_CACHE | FOPEN_NOFLUSH)
 
 #define SSH_CONFIG "/etc/ssh/ssh_config"
 #define SSH_CONFIG_D "/etc/ssh/ssh_config.d"
@@ -974,7 +981,7 @@ static int op_open(gate *g, const struct fuse_in_header *h,
     struct fuse_open_out o;
     memset(&o, 0, sizeof o);
     o.fh = add_file(g, fd, wr);
-    o.open_flags = FOPEN_KEEP_CACHE;
+    o.open_flags = OPEN_FLAGS;
     reply(g, h->unique, &o, sizeof o);
     return 0;
 }
@@ -1011,7 +1018,7 @@ static int op_create(gate *g, const struct fuse_in_header *h,
     struct fuse_open_out o;
     memset(&o, 0, sizeof o);
     o.fh = add_file(g, fd, 1);
-    o.open_flags = FOPEN_KEEP_CACHE;
+    o.open_flags = OPEN_FLAGS;
     struct iovec v[2];
     v[0].iov_base = &e;
     v[0].iov_len = sizeof e;
@@ -1278,7 +1285,6 @@ static opfn op_of(uint32_t op)
     case FUSE_WRITE: return op_write;
     case FUSE_STATFS: return op_statfs;
     case FUSE_RELEASE: return op_release;
-    case FUSE_FLUSH: return op_ok;
     case FUSE_FSYNC: return op_fsync;
     case FUSE_OPENDIR: return op_opendir;
     case FUSE_READDIR: return op_readdir;

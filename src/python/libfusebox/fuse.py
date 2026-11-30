@@ -101,6 +101,11 @@ FOPEN_KEEP_CACHE = 2
 #: open(2) strips it from the flags a process passes, so none can fake it.
 FMODE_EXEC = 0o40
 PROBE_NID = 1 << 62
+#: FLUSH would only be acknowledged, yet costs a round trip and an inode
+#: lock in the kernel on every close: FOPEN_NOFLUSH (7.35) spares both,
+#: and an older kernel turns FLUSH off for the connection on ENOSYS.
+FOPEN_NOFLUSH = 1 << 5
+OPEN_FLAGS = FOPEN_KEEP_CACHE | FOPEN_NOFLUSH
 DT_DIR, DT_REG, DT_LNK = 4, 8, 10
 MAX_WRITE, MAX_PAGES_N = 1 << 20, 256
 OPEN_STRIP = ~(os.O_CREAT | os.O_EXCL | os.O_NOCTTY | os.O_DIRECT)
@@ -659,7 +664,7 @@ class Gate(object):
         if wr:
             self.srv.wrote(st)
         self.reply(h[2], OPEN_OUT.pack(self.add_file(fd, wr),
-                                       FOPEN_KEEP_CACHE, 0))
+                                       OPEN_FLAGS, 0))
 
     def op_create(self, h, b):
         flags, mode = IIII.unpack_from(b, 0)[:2]
@@ -671,7 +676,7 @@ class Gate(object):
         st = os.fstat(fd)
         self.srv.wrote(st)
         self.reply(h[2], self.entry(p, st) + OPEN_OUT.pack(
-            self.add_file(fd, True), FOPEN_KEEP_CACHE, 0))
+            self.add_file(fd, True), OPEN_FLAGS, 0))
 
     def op_read(self, h, b):
         fh, off, size = IO_IN.unpack_from(b, 0)[:3]
@@ -692,9 +697,6 @@ class Gate(object):
         f = self.files.pop(Q1.unpack_from(b, 0)[0], None)
         if f is not None:
             os.close(f[0])
-        self.reply(h[2])
-
-    def op_flush(self, h, b):
         self.reply(h[2])
 
     def op_fsync(self, h, b):
@@ -801,7 +803,8 @@ class ExecGate(Gate):
                     raise OSError(errno.EACCES, "execute-only")
         fd = os.open(p, os.O_RDONLY | os.O_CLOEXEC)
         self.reply(h[2], OPEN_OUT.pack(self.add_file(fd, False),
-                                       FOPEN_KEEP_CACHE, 0))
+                                       OPEN_FLAGS, 0))
+
 
 class Server(object):
     """Serves every gate from one thread; a parked call costs nothing until
