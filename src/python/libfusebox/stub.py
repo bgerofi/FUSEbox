@@ -6,18 +6,21 @@ The supervisor passes this source with python -c: libFUSEbox may run from
 a zip archive, and nothing should be read through the gates before the
 filter is in place, so the stub imports nothing of libFUSEbox.
 
-  python3 -I -S -B -c SOURCE SOCK HEX [PROBE] -- CMD...
+  python3 -I -S -B -c SOURCE SOCK HEX NOFILE [PROBE] -- CMD...
 
 SOCK is the inherited socket to the supervisor; HEX the filter, eight bytes
-an instruction, or - for none; PROBE a sentinel path on the first FUSE gate
-to test with a failing execve before installing the filter, or -.  The
-supervisor learns this process's pid
-from the socket's credentials and takes the listener with pidfd_getfd, as
-sending the fd itself would be a call the new filter hands to a supervisor
-that does not have the listener yet.
+an instruction, or - for none; NOFILE the soft fd limit to put back (the
+supervisor raised it for itself), or - to leave it; PROBE a sentinel path
+on the first FUSE gate to test with a failing execve before installing the
+filter, or -.  The supervisor learns this process's pid from the socket's
+credentials and takes the listener with pidfd_getfd, as sending the fd
+itself would be a call the new filter hands to a supervisor that does not
+have the listener yet.
 """
+
 import ctypes
 import os
+import resource
 import signal
 import struct
 import sys
@@ -45,10 +48,10 @@ def install(libc, code):
 
 
 def main(args):
-    if len(args) > 3 and args[3] == "--":
-        probe, cmd = "-", args[4:]
+    if len(args) > 4 and args[4] == "--":
+        probe, cmd = "-", args[5:]
     else:
-        probe, cmd = args[3], args[5:]
+        probe, cmd = args[4], args[6:]
     try:
         libc = ctypes.CDLL(None, use_errno=True)
         libc.syscall.restype = ctypes.c_long
@@ -74,6 +77,9 @@ def main(args):
         libc.prctl(PR_SET_PDEATHSIG, L(signal.SIGKILL), L(0), L(0), L(0))
         if os.getppid() != parent:
             os._exit(137)
+        if args[3] != "-":
+            resource.setrlimit(resource.RLIMIT_NOFILE, (int(args[3]), (
+                resource.getrlimit(resource.RLIMIT_NOFILE)[1])))
         os.execvp(cmd[0], cmd)
     except BaseException as e:
         try:

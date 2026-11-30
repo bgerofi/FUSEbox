@@ -45,6 +45,15 @@ _Noreturn void fbx_die(const char *fmt, ...) FBX_ATTR_FMT(1, 2);
 double now_mono(void);
 double now_wall(void);
 
+/* The soft fd limit is raised to the hard one where a sandbox is served
+ * (the fuse rung keeps a backing fd per file the command has open) and
+ * put back before the command runs, so it starts with the limit it had.
+ * fbx_nofile_saved gives the limit to put back, when one was raised. */
+void fbx_nofile_raise(void);
+int fbx_nofile_saved(unsigned long long *cur);
+void fbx_nofile_set(unsigned long long cur);
+void fbx_nofile_restore(void);
+
 typedef enum { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ } jtype;
 typedef struct jval jval;
 struct jval {

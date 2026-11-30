@@ -19,6 +19,7 @@ import array
 import errno as E
 import fcntl
 import os
+import resource
 import signal
 import socket
 import stat
@@ -1986,6 +1987,32 @@ def take_fd(sock, pid, check=None, ready=None):
     return fd
 
 
+NOFILE = None    # the soft fd limit raise_nofile found, once raised
+
+
+def raise_nofile():
+    """Lift the soft fd limit to the hard one where the sandbox is
+    served: the fuse rung keeps a backing fd open for every file the
+    command has open, which a parallel build takes past the usual 1024.
+    child and sb_stub put the old limit back before the command runs."""
+    global NOFILE
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if NOFILE is not None or soft == hard:
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    except (OSError, ValueError):
+        return
+    NOFILE = soft
+
+
+def restore_nofile():
+    if NOFILE is not None:
+        resource.setrlimit(resource.RLIMIT_NOFILE,
+                           (NOFILE, resource.getrlimit(
+                               resource.RLIMIT_NOFILE)[1]))
+
+
 def child(sock, other, insns, argv, prep=None):
     """The forked command; sb_stub does the same under bwrap."""
     try:
@@ -2001,6 +2028,7 @@ def child(sock, other, insns, argv, prep=None):
         os.closerange(3, 65536)
         for s in (signal.SIGPIPE, signal.SIGXFSZ, signal.SIGINT):
             signal.signal(s, signal.SIG_DFL)
+        restore_nofile()
         os.execvp(argv[0], argv)
     except BaseException as e:
         try:
@@ -2061,6 +2089,7 @@ def start(opts, broker, prep=None, trap_files=True, launch=None, ready=None):
     stub does what child does) and returns the pid to reap, or None;
     ready() runs once the listener is ours, before the command does."""
     global SUP, CHECK
+    raise_nofile()
     SUP = Supervisor(opts, broker)
     CHECK = opts.mode == "check"
     insns = None

@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -209,6 +210,47 @@ double now_wall(void)
     struct timespec t;
     clock_gettime(CLOCK_REALTIME, &t);
     return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static rlim_t nofile_cur;
+static int nofile_raised;
+
+void fbx_nofile_raise(void)
+{
+    struct rlimit r;
+    if (nofile_raised || getrlimit(RLIMIT_NOFILE, &r) != 0
+        || r.rlim_cur >= r.rlim_max)
+        return;
+    rlim_t cur = r.rlim_cur;
+    r.rlim_cur = r.rlim_max;
+    if (setrlimit(RLIMIT_NOFILE, &r) != 0) {
+        fbx_dbg("cannot raise the fd limit: %s", strerror(errno));
+        return;
+    }
+    nofile_cur = cur;
+    nofile_raised = 1;
+}
+
+int fbx_nofile_saved(unsigned long long *cur)
+{
+    if (nofile_raised)
+        *cur = (unsigned long long)nofile_cur;
+    return nofile_raised;
+}
+
+void fbx_nofile_set(unsigned long long cur)
+{
+    struct rlimit r;
+    if (getrlimit(RLIMIT_NOFILE, &r) != 0 || (rlim_t)cur > r.rlim_max)
+        return;
+    r.rlim_cur = (rlim_t)cur;
+    setrlimit(RLIMIT_NOFILE, &r);
+}
+
+void fbx_nofile_restore(void)
+{
+    if (nofile_raised)
+        fbx_nofile_set((unsigned long long)nofile_cur);
 }
 
 /* ---- JSON reader: enough for the ask protocol, config and rules. ---- */

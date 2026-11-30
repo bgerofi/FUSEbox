@@ -957,7 +957,12 @@ class Server(object):
             if self.ctl is not None:
                 rl.append(self.ctl.fileno())
             tmo = 0.25 if (self.intr or self.status is not None) else None
-            r = select.select(rl, [], [], tmo)[0]
+            # poll, as select refuses fds past 1023, where the gates may
+            # be once the fd limit is raised (sb_seccomp.raise_nofile).
+            pl = select.poll()
+            for fd in rl:
+                pl.register(fd, select.POLLIN)
+            r = [fd for fd, _ in pl.poll(None if tmo is None else tmo * 1e3)]
             if sig_r in r:
                 try:
                     while os.read(sig_r, 512):

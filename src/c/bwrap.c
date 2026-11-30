@@ -885,6 +885,11 @@ pid_t bw_spawn(void *arg, int sock, const sc_prog *prog)
     snprintf(num, sizeof num, "%d", sock);
     sv_push(&a, num);
     sv_pushn(&a, filter_hex(prog));
+    unsigned long long nofile;
+    if (fbx_nofile_saved(&nofile))
+        sv_pushn(&a, xasprintf("%llu", nofile));
+    else
+        sv_push(&a, "-");
     sv_push(&a, "--");
     for (char **c = l->cmd; *c; c++)
         sv_push(&a, *c);
@@ -1007,16 +1012,19 @@ void bw_close(bw_launch *l)
 }
 
 /* ---- the stub: the command's first process inside the view ----
- * fusebox _stub SOCK HEX -- CMD...: install the filter the supervisor
- * built, hand over the listener (the supervisor learns our pid from the
- * socket's credentials and takes it with pidfd_getfd), exec CMD. */
+ * fusebox _stub SOCK HEX NOFILE -- CMD...: install the filter the
+ * supervisor built, hand over the listener (the supervisor learns our pid
+ * from the socket's credentials and takes it with pidfd_getfd), put back
+ * the soft fd limit the supervisor raised (NOFILE, or - when it did not)
+ * and exec CMD. */
 int cmd_stub(int argc, char **argv)
 {
-    if (argc < 4 || strcmp(argv[2], "--") != 0) {
+    if (argc < 5 || strcmp(argv[3], "--") != 0) {
         dprintf(2, "libfusebox: cannot start ?: bad stub arguments\n");
         _exit(127);
     }
-    char **cmd = argv + 3;
+    char **cmd = argv + 4;
+    const char *nofile = argv[2];
     pid_t parent = getppid();
     int sock = atoi(argv[0]);
     const char *code = argv[1];
@@ -1066,6 +1074,8 @@ int cmd_stub(int argc, char **argv)
     prctl(PR_SET_PDEATHSIG, (long)SIGKILL, 0L, 0L, 0L);
     if (getppid() != parent)
         _exit(137);
+    if (strcmp(nofile, "-") != 0)
+        fbx_nofile_set(strtoull(nofile, NULL, 10));
     execvp(cmd[0], cmd);
     int e = errno;
     dprintf(2, "libfusebox: cannot start %s: [Errno %d] %s\n", cmd[0], e,

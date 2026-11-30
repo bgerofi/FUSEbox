@@ -129,7 +129,7 @@ Results on the development host (RHEL 9, kernel 5.14, no Landlock): all
 refusing in both), with the glibc and with the static musl build; the
 fuse cases also agree under LVSB_BWRAP=1; all eleven ptycmp.py scenarios
 agree, also with the static build under bwrap.  The Python suite
-(tests/python/test_libfusebox.py) passes 15 of 15 with FUSEBOX_BIN set
+(tests/python/test_libfusebox.py) passes 16 of 16 with FUSEBOX_BIN set
 to the C binary.
 
 

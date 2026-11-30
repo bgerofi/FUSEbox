@@ -351,7 +351,9 @@ class Launch(object):
         return fds
 
     def argv(self, info_fd, sock_fd, code, ssh_binds=()):
+        from . import seccomp as sb_seccomp
         o = self.o
+        nofile = sb_seccomp.NOFILE
         a = [self.bwrap, "--die-with-parent", "--info-fd", str(info_fd),
              "--ro-bind", "/", "/"]
         a += dev_args(getattr(o, "private_pts", True))
@@ -372,7 +374,8 @@ class Launch(object):
                  if getattr(o, "exec_probe", None) and o.fuse else "-")
         a += ["--remount-ro", "/dev", "--chdir", os.getcwd(), "--",
               sys.executable, "-I", "-S", "-B", "-c", stub_source(),
-              str(sock_fd), code, probe, "--"]
+              str(sock_fd), code, "-" if nofile is None else str(nofile),
+              probe, "--"]
         return a + self.cmd
 
     def spawn(self, sock, insns):

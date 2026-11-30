@@ -282,6 +282,7 @@ static void child(int sock, int other, const sc_prog *prog, char **argv,
     signal(SIGPIPE, SIG_DFL);
     signal(SIGXFSZ, SIG_DFL);
     signal(SIGINT, SIG_DFL);
+    fbx_nofile_restore();
     execvp(argv[0], argv);
     child_fail(argv[0], "");
 }
@@ -297,6 +298,7 @@ pid_t sc_start(fbx_opts *o, broker *b, void (*prep)(void *), void *arg,
                pid_t (*launch)(void *, int, const sc_prog *),
                void (*ready)(void *), void *larg)
 {
+    fbx_nofile_raise();
     sup_init(o, b);
     sc_prog prog = {0};
     const sc_prog *pp = NULL;

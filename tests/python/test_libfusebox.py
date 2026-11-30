@@ -1135,6 +1135,68 @@ def test_exec_probe_falls_back_to_seccomp_when_fmode_exec_absent():
     print("exec probe falls back to seccomp when FMODE_EXEC absent: OK")
 
 
+_HOLD_FILES = r"""
+import os, resource, sys
+path, n, k = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+r, w = os.pipe()
+go_r, go_w = os.pipe()
+kids = []
+for _ in range(k):
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        os.close(go_w)
+        fds = [os.open(path, os.O_RDONLY) for _ in range(n)]
+        os.write(w, b"x")
+        os.close(w)
+        os.read(go_r, 1)
+        os._exit(0)
+    kids.append(pid)
+os.close(w)
+os.close(go_r)
+got = b""
+while True:
+    b = os.read(r, 64)
+    if not b:
+        break
+    got += b
+os.close(go_w)
+ok = all(os.waitpid(p, 0)[1] == 0 for p in kids)
+print(resource.getrlimit(resource.RLIMIT_NOFILE)[0], len(got), ok)
+"""
+
+
+def test_commands_hold_more_files_than_the_soft_fd_limit_yet_keep_it():
+    """The fuse rung keeps a backing fd for every file the command has
+    open, so a parallel build (make -j224) holds more than the usual soft
+    limit of 1024 at once; the sandbox ran out, and the compilers got
+    EMFILE and execs were denied.  It raises its own limit now, but the
+    command must still start with the limit it was given."""
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard < 4096:
+        pytest.skip("hard fd limit %d is too low to test" % hard)
+    rungs = [r for r in ("seccomp", "fuse") if r in USABLE]
+    if not rungs:
+        pytest.skip("no seccomp or fuse rung (rungs=%r)" % USABLE)
+    with _HomeArea() as a:
+        f = a.p("held.txt")
+        with open(f, "w") as fh:
+            fh.write("x\n")
+        resource.setrlimit(resource.RLIMIT_NOFILE, (1024, hard))
+        try:
+            for rung in rungs:
+                res = libfusebox.run(
+                    [PY, "-c", _HOLD_FILES, f, "400", "4"], rung=rung,
+                    capture_output=True, text=True)
+                assert res.returncode == 0, (rung, res)
+                assert res.stdout.split() == ["1024", "4", "True"], (
+                    rung, res)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    print("commands hold more files than the soft fd limit yet keep it: OK")
+
+
 def main():
     test_every_module_is_ascii_python36_and_stdlib_only()
     test_config_loads_validates_and_rejects_broken_files()
@@ -1154,6 +1216,7 @@ def main():
         test_extra_secrets_and_protect_write_options,
         test_deny_and_ask_exec_serve_programs_execute_only,
         test_exec_probe_falls_back_to_seccomp_when_fmode_exec_absent,
+        test_commands_hold_more_files_than_the_soft_fd_limit_yet_keep_it,
     ):
         try:
             t()
