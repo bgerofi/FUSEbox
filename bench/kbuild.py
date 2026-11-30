@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Time a Linux kernel build natively and in the Python and C sandboxes.
+
+Builds the kernel tree --src out of tree into --out (emptied before every
+run, and the one --write directory) from --config (default: make
+defconfig, once) at each -j of --jobs, under each of --variants: native,
+then {c,py}-{seccomp,fuse}, the sandbox's default policy otherwise.  Both
+trees should be under HOME, which the fuse rung serves through FUSE.
+
+The build runs tools it has just compiled (fixdep, conf, objtool), and
+running a file written during the session is always asked; no config
+rule may allow it in advance.  So an auto-prompter on --ask answers each
+such question "allow this file for this command" (the prompter's f key)
+and every other question "deny"; the questions are counted per run.
+
+Per run: the wall time of the whole launch, the CPU time of everything
+it ran, and the busiest thread of the sandbox process (the FUSE server or
+a supervisor worker) as a share of one core, from /proc every 0.5 s: near
+100% means that thread is what the build waits for; also the most fds
+that process held.  CPU time grows with how many jobs run at once (SMT
+siblings share a core, turbo drops): native -j224 takes over twice the
+CPU of -j32 on a 112-core host, so a sandbox that slows the build down
+shows less CPU than native at the same -j.  Make runs with -s;
+the tools it needs (flex, bison, the libelf headers) must be on PATH.
+
+Usage: python3 bench/kbuild.py --src DIR [--out DIR] [--jobs 8,32,...]
+           [--runs N] [--variants native,c-fuse,...] [-o FILE.jsonl]
+"""
+import argparse
+import json
+import os
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bench  # noqa: E402
+import perf  # noqa: E402
+
+TICK = os.sysconf("SC_CLK_TCK")
+VARIANTS = ["native", "c-seccomp", "c-fuse", "py-seccomp", "py-fuse"]
+
+
+class AutoPrompter(object):
+    """Answers --ask unix:SOCK: exec of a fresh file allowed for the
+    command, anything else denied; keeps every question for the report."""
+
+    def __init__(self, path):
+        self.path = path
+        self.asked = []
+        self.lock = threading.Lock()
+        self.ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.ls.bind(path)
+        self.ls.listen(8)
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        while True:
+            conn, _ = self.ls.accept()
+            threading.Thread(target=self.serve, args=(conn,),
+                             daemon=True).start()
+
+    def serve(self, conn):
+        buf = b""
+        with conn:
+            while True:
+                data = conn.recv(65536)
+                if not data:
+                    return
+                buf += data
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    try:
+                        m = json.loads(line.decode("utf-8", "replace"))
+                    except ValueError:
+                        continue
+                    if m.get("t") == "ask":
+                        self.answer(conn, m)
+
+    def answer(self, conn, m):
+        ok = m.get("kind") == "exec"
+        with self.lock:
+            self.asked.append((m.get("kind"), m.get("path"),
+                               bool(m.get("fresh")), ok))
+        msg = {"t": "answer", "id": m.get("id"),
+               "decision": "allow" if ok else "deny",
+               "scope": "cmd", "what": "file"}
+        conn.sendall(json.dumps(msg).encode() + b"\n")
+
+    def take(self):
+        with self.lock:
+            asked, self.asked = self.asked, []
+        return asked
+
+
+class Sampler(object):
+    """CPU seconds per thread of one process, and its most open file
+    descriptors, read from /proc every 0.5 s while it runs (the last half
+    second before exit is lost).  hot counts the samples in which one
+    thread used 90% of a core or more since the last: the share of the
+    run that thread was saturated, which its mean share hides (the link
+    at the end runs one job)."""
+
+    def __init__(self, pid):
+        self.pid = pid
+        self.cpu = {}
+        self.fds = 0
+        self.t = None
+        self.hot = 0
+        self.n = 0
+        self.done = threading.Event()
+        self.th = threading.Thread(target=self.loop, daemon=True)
+        self.th.start()
+
+    def sample(self):
+        d = "/proc/%d/task" % self.pid
+        now = time.monotonic()
+        try:
+            tids = os.listdir(d)
+        except OSError:
+            return
+        cur = {}
+        for tid in tids:
+            try:
+                with open("%s/%s/stat" % (d, tid), "rb") as f:
+                    v = f.read().rpartition(b")")[2].split()
+            except OSError:
+                continue
+            cur[tid] = (int(v[11]) + int(v[12])) / TICK
+        if self.t is not None and cur and now > self.t:
+            top = max((c - self.cpu.get(tid, 0.0)) / (now - self.t)
+                      for tid, c in cur.items())
+            self.n += 1
+            self.hot += top >= 0.9
+        self.t = now
+        self.cpu.update(cur)
+        try:
+            n = len(os.listdir("/proc/%d/fd" % self.pid))
+        except OSError:
+            return
+        self.fds = max(self.fds, n)
+
+    def loop(self):
+        while not self.done.wait(0.5):
+            self.sample()
+
+    def stop(self):
+        self.done.set()
+        self.th.join()
+        return (max(self.cpu.values() or [0.0]), sum(self.cpu.values()),
+                self.fds, self.hot / self.n if self.n else 0.0)
+
+
+def make_argv(a, j):
+    return (["make", "-s", "-C", a.src, "O=" + a.out, "-j%d" % j]
+            + a.target)
+
+
+def run_once(a, var, j, tmp, prompter):
+    shutil.rmtree(a.out, ignore_errors=True)
+    os.makedirs(a.out)
+    shutil.copy(a.config, os.path.join(a.out, ".config"))
+    sf = os.path.join(tmp, "stats.jsonl")
+    if os.path.exists(sf):
+        os.unlink(sf)
+    argv = make_argv(a, j)
+    if var != "native":
+        impl, rung = var.split("-")
+        argv = ({"c": bench.C, "py": bench.PY}[impl]
+                + ["exec", "--rung", rung, "--write", a.out,
+                   "--ask", "unix:" + prompter.path, "--stats", sf,
+                   "--threads", str(a.t), "--"] + argv)
+    if (var, j) not in a.shown:
+        a.shown.add((var, j))
+        print("$ " + " ".join(argv), flush=True)
+    env = dict(os.environ, LVSB_LABEL="kbuild/%s/j%d" % (var, j),
+               PYTHONPATH=os.path.join(bench.TOP, "src", "python"))
+    load = os.getloadavg()[0]
+    prompter.take()
+    t0 = time.monotonic()
+    p = subprocess.Popen(argv, cwd=a.out, env=env)
+    smp = Sampler(p.pid) if var != "native" else None
+    _, status, ru = os.wait4(p.pid, 0)
+    wall = time.monotonic() - t0
+    p.returncode = os.waitstatus_to_exitcode(status)
+    busiest, own, fds, hot = smp.stop() if smp else (0.0, 0.0, 0, 0.0)
+    asked = prompter.take()
+    if p.returncode != 0 or not os.path.exists(
+            os.path.join(a.out, "vmlinux")):
+        for q in asked:
+            print("  asked: %s %s fresh=%s -> %s" % q)
+        sys.exit("%s -j%d: exit status %d" % (var, j, p.returncode))
+    stats = {}
+    if os.path.exists(sf):
+        with open(sf) as f:
+            stats = json.loads(f.read().splitlines()[-1])
+    return {"variant": var, "jobs": j, "wall_s": wall,
+            "cpu_s": ru.ru_utime + ru.ru_stime, "load1": load,
+            "busiest_thread_s": busiest, "sandbox_cpu_s": own,
+            "peak_fds": fds, "saturated": hot,
+            "questions": len(asked),
+            "exec_allowed": sum(1 for q in asked if q[3]),
+            "denied_asked": [q[:2] for q in asked if not q[3]],
+            "notifications": stats.get("notifications"),
+            "handler_s": stats.get("handler_s"),
+            "denied": stats.get("denied")}
+
+
+def show_run(r):
+    s = ("%-10s -j%-3d %7.1f s wall, %7.0f s cpu, load %5.1f"
+         % (r["variant"], r["jobs"], r["wall_s"], r["cpu_s"], r["load1"]))
+    if r["variant"] != "native":
+        s += (", busiest sandbox thread %3.0f%% (%.1f s; 90%%+ busy in"
+              " %.0f%% of the run), sandbox %.1f s cpu, %d fds at most,"
+              " %d questions (%d exec allowed)"
+              % (100 * r["busiest_thread_s"] / r["wall_s"],
+                 r["busiest_thread_s"], 100 * r["saturated"],
+                 r["sandbox_cpu_s"], r["peak_fds"], r["questions"],
+                 r["exec_allowed"]))
+        if r["notifications"] is not None:
+            s += ", %d notifications" % r["notifications"]
+    print(s, flush=True)
+    for kind, path in r["denied_asked"]:
+        print("  DENIED (asked): %s %s" % (kind, path), flush=True)
+
+
+def busy_table(a, res):
+    vs = [v for v in a.variants if v != "native"]
+    head = [""] + vs
+    lines = [head]
+    for j in a.jobs:
+        row = ["-j%d" % j]
+        for v in vs:
+            rs = res[(j, v)]
+            pct = [100 * r["busiest_thread_s"] / r["wall_s"] for r in rs]
+            m, sd = perf.mean_sd(pct)
+            hot, _ = perf.mean_sd([100 * r["saturated"] for r in rs])
+            row.append("%.0f +- %.0f %% (%.0f%%)" % (m, sd, hot))
+        lines.append(row)
+    w = [max(len(ln[i]) for ln in lines) for i in range(len(head))]
+    print("\nBusiest thread of the sandbox process, share of one core"
+          " (in parentheses: share of the run it was 90%+ busy)")
+    for k, ln in enumerate(lines):
+        print("  ".join([ln[0].ljust(w[0])]
+                        + [c.rjust(w[i]) for i, c in enumerate(ln) if i]))
+        if k == 0:
+            print("  ".join("-" * x for x in w))
+
+
+def main():
+    n = os.cpu_count()
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--src", required=True, help="kernel source tree")
+    ap.add_argument("--out", help="build directory, emptied before every"
+                    " run (default: out beside --src)")
+    ap.add_argument("--config", help=".config to build (default:"
+                    " make defconfig)")
+    ap.add_argument("--jobs", default=",".join(
+        str(x) for x in sorted({min(8, n), min(32, n), max(1, n // 2), n})),
+        help="make -j values (default 8,32,ncpu/2,ncpu)")
+    ap.add_argument("--runs", type=int, default=1, help="runs per cell")
+    ap.add_argument("--variants", default=",".join(VARIANTS))
+    ap.add_argument("-t", type=int, default=1,
+                    help="supervisor threads (--threads)")
+    ap.add_argument("--target", action="append", default=[],
+                    help="make target (default: make's own)")
+    ap.add_argument("-o", help="append one JSON line per run here")
+    a = ap.parse_args()
+    a.src = os.path.abspath(a.src)
+    a.out = os.path.abspath(a.out or os.path.join(
+        os.path.dirname(a.src), "out"))
+    a.jobs = [int(x) for x in a.jobs.replace(",", " ").split()]
+    a.variants = a.variants.replace(",", " ").split()
+    if not os.path.exists(os.path.join(a.src, "Kbuild")):
+        ap.error("%s is not a kernel source tree" % a.src)
+    bad = [v for v in a.variants if v not in VARIANTS]
+    if bad or "native" not in a.variants:
+        ap.error("variants are %s, native among them" % ",".join(VARIANTS))
+    a.variants = [v for v in VARIANTS if v in a.variants]
+    if a.runs < 1 or not a.jobs or min(a.jobs) < 1:
+        ap.error("--runs and --jobs must be positive")
+    a.shown = set()
+    tmp = tempfile.mkdtemp(prefix="fbx-kbuild-")
+    try:
+        prompter = AutoPrompter(os.path.join(tmp, "ask.sock"))
+        if not a.config:
+            cfg = os.path.join(tmp, "cfg")
+            subprocess.run(["make", "-s", "-C", a.src, "O=" + cfg,
+                            "defconfig"], check=True)
+            a.config = os.path.join(tmp, "defconfig")
+            shutil.copy(os.path.join(cfg, ".config"), a.config)
+            shutil.rmtree(cfg)
+        kv = subprocess.run(["make", "-s", "-C", a.src, "kernelversion"],
+                            stdout=subprocess.PIPE, universal_newlines=True)
+        u = os.uname()
+        print("# %s %s, %d cpus, load %.1f; linux %s, %s; out %s; c %s,"
+              " python %s, %d supervisor thread(s)"
+              % (u.nodename, u.release, n, os.getloadavg()[0],
+                 kv.stdout.strip(), os.path.basename(a.config), a.out,
+                 bench.C[0], sys.version.split()[0], a.t), flush=True)
+        res = {}
+        for j in a.jobs:
+            for _ in range(a.runs):
+                for v in a.variants:
+                    r = run_once(a, v, j, tmp, prompter)
+                    show_run(r)
+                    res.setdefault((j, v), []).append(r)
+                    if a.o:
+                        with open(a.o, "a") as f:
+                            f.write(json.dumps(r) + "\n")
+        vs = [(v, None, None) for v in a.variants]
+        for key, title in (
+                ("wall_s", "Kernel build: wall time"),
+                ("cpu_s", "Kernel build: CPU time (user + sys) of"
+                          " everything the launch ran")):
+            rows = [("-j%d" % j, {v: [r[key] for r in res[(j, v)]]
+                                  for v in a.variants}) for j in a.jobs]
+            perf.table("%s, mean +- stddev over %d run(s)"
+                       % (title, a.runs), rows, vs)
+        if len(a.variants) > 1:
+            busy_table(a, res)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(a.out, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -199,3 +199,39 @@ one), c 0.120, py-fuse 0.143 and c-fuse 0.057: the GIL makes Python slower
 with more workers, C scales, and the fuse rung barely traps this work.
 Both fuse servers are one thread; untar-here with eight supervisor threads
 gives py-fuse 0.171 and c-fuse 0.078, as with one.
+
+    python3 bench/kbuild.py --src DIR [--out DIR] [--config FILE] [-t N]
+        [--jobs 8,32,...] [--runs N] [--variants native,c-fuse,...]
+
+builds a Linux tree out of tree (into --out, emptied before every run)
+natively and under each implementation's seccomp and fuse rung with its
+default policy, at each -j; flex, bison and the libelf headers must be on
+PATH.  The build runs tools it has just compiled (fixdep, conf, objtool),
+and running a file written during the session is always asked, so an
+auto-prompter on --ask allows each such exec for its command (19 per
+build) and denies anything else.  Besides wall and CPU time it samples
+the sandbox process from /proc every 0.5 s: its busiest thread as a share
+of one core, and the share of samples in which that thread was 90 % busy
+or more.  Linux 7.3-rc7 defconfig, one run per cell, one supervisor
+thread, same host (shared, so expect some noise), wall time in seconds:
+
+    -j     native  c-seccomp  c-fuse  py-seccomp  py-fuse
+    8       168.1      197.5   195.6       367.6    201.7
+    32       67.1      120.1    86.2       364.8    110.4
+    112      40.3      101.2    86.3       364.5    121.9
+    224      42.5      105.9    87.9       375.5    122.2
+
+Past -j32 the sandboxes gain little or nothing while native goes from 67
+to 40 s.  From -j32 on, the C fuse server's one thread is 90 % busy or
+more for 56-60 % of each run and c-fuse holds at 86-88 s, which points at
+the server.  The seccomp supervisor's busiest thread stays near 55 % of a
+core; eight supervisor threads bring c-seccomp at -j224 from 105.9 to
+94.0 s while its CPU time rises from 119 to 405 s, so its workers
+contend.  Python's seccomp rung takes 365-376 s at any -j: a build traps
+9.2 million syscalls (5.1 million emulated opens at about 80 us against
+C's 23 us) and the GIL holds the supervisor to about 1.25 cores.  The
+launcher holds one fd per file open through FUSE, 3300-3500 at -j224,
+which is why the sandbox raises its soft fd limit.  CPU time grows with
+-j even natively (SMT siblings share a core, turbo drops): native -j224
+takes 3036 s of CPU against 1353 s at -j32, so a sandbox that slows the
+build down shows less CPU than native at the same -j.
