@@ -150,6 +150,17 @@ pip install -e .
 This installs the `libfusebox` Python package and the `fusebox-cli` command.
 No external dependencies are required.
 
+## Repository layout
+
+```
+src/python/libfusebox/  the Python library and fusebox-cli (pip install)
+src/c/                  fusebox, a C port of the same CLI (README.md there)
+tests/python/           pytest suite; FUSEBOX_BIN=build/fusebox runs it on C
+tests/c/                cmp.sh, ptycmp.py: the C port must behave as Python
+bench/                  bench.py, perf.py: Python vs C vs native timings
+Makefile                make -> build/fusebox; make test runs all the above
+```
+
 ## `fusebox-cli`
 
 Run a command inside the FUSE sandbox using a JSON policy config:

@@ -3,12 +3,12 @@
 # of $RUNGS (default "seccomp fuse"; empty runs none), and check that
 # output, exit status and the resulting file tree agree; then the same for
 # the subcommands besides exec (rules, probe, prompter usage), as
-# libfusebox and as fusebox-cli.  Usage: sh c/tests/cmp.sh  (needs
-# python3 and c/fusebox).  The scratch tree lives under $CMP_TMPDIR
+# libfusebox and as fusebox-cli.  Usage: sh tests/c/cmp.sh  (needs
+# python3 and build/fusebox: make).  The scratch tree lives under $CMP_TMPDIR
 # (default $HOME): the fuse rung gates HOME but leaves /tmp native.
 top=$(cd "$(dirname "$0")/../.." && pwd)
-PY="env PYTHONPATH=$top/src python3 -m libfusebox"
-C=${FBX_C:-$top/c/fusebox}
+PY="env PYTHONPATH=$top/src/python python3 -m libfusebox"
+C=${FBX_C:-$top/build/fusebox}
 RUNGS=${RUNGS-"seccomp fuse"}
 T=$(mktemp -d "${CMP_TMPDIR:-$HOME}/.fusebox-cmp.XXXXXX") || exit 1
 trap 'kill $SP 2>/dev/null; rm -rf "$T"' EXIT
@@ -42,7 +42,7 @@ check() {  # check NAME OPTS... -- CMD...
 }
 
 pycli() {
-    PYTHONPATH=$top/src python3 -c 'import sys
+    PYTHONPATH=$top/src/python python3 -c 'import sys
 from libfusebox.cli import main
 sys.exit(main(sys.argv[1:]))' "$@"
 }

@@ -3,8 +3,8 @@
 pty: prompter (all four prompter/exec pairings on both rungs, the peer
 vet), the inner-pty run, the /dev/tty run and the no-tty refusals.  Each
 scenario runs once per implementation; normalized transcripts must be
-equal.  Usage: python3 c/tests/ptycmp.py [SCENARIO-PREFIX...]; FBX_C
-names the C binary (default c/fusebox), the scratch tree lives under
+equal.  Usage: python3 tests/c/ptycmp.py [SCENARIO-PREFIX...]; FBX_C
+names the C binary (default build/fusebox), the scratch tree lives under
 $CMP_TMPDIR (default $HOME), where the fuse rung gates writes."""
 import difflib
 import fcntl
@@ -21,8 +21,8 @@ import time
 
 TOP = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))))
-C = os.environ.get("FBX_C", TOP + "/c/fusebox")
-ENV = dict(os.environ, PYTHONPATH=TOP + "/src")
+C = os.environ.get("FBX_C", TOP + "/build/fusebox")
+ENV = dict(os.environ, PYTHONPATH=TOP + "/src/python")
 PY = [sys.executable, "-m", "libfusebox"]
 PYCLI = [sys.executable, "-c", "import sys\nfrom libfusebox.cli import main\n"
          "sys.exit(main(sys.argv[1:]))"]

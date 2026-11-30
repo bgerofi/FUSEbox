@@ -1,6 +1,6 @@
 """Standalone tests for libFUSEbox and fusebox-cli.
 
-Run with ``pytest`` or directly via ``python3 tests/test_libfusebox.py``.
+Run with ``pytest`` or directly via ``python3 tests/python/test_libfusebox.py``.
 """
 
 import ast
@@ -18,8 +18,10 @@ import time
 
 import pytest
 
-# Allow running directly without an editable install (python3 tests/test_libfusebox.py).
-_SRC = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "src"))
+# Allow running directly without an editable install
+# (python3 tests/python/test_libfusebox.py).
+_SRC = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..",
+                                     "src", "python"))
 if os.path.isdir(os.path.join(_SRC, "libfusebox")) and _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 

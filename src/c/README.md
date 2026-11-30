@@ -73,9 +73,12 @@ Known differences and gaps:
 Building
 --------
 
-    make                 # ./fusebox, gcc -O2 -g, dynamic glibc
-    make static ZIG=...  # ./fusebox-x86_64, static musl via zig cc
-    make static-arm ZIG=...  # ./fusebox-aarch64 (see above)
+From the top of the repository (the Makefile is there):
+
+    make                 # build/fusebox, gcc -O2 -g, dynamic glibc
+    make static ZIG=...  # build/fusebox-x86_64, static musl via zig cc
+    make static-arm ZIG=...  # build/fusebox-aarch64 (see above)
+    make test            # tests/python against both, then tests/c/cmp.sh
 
 ZIG is a command that runs zig, for example "python3 -m ziglang" with the
 ziglang wheel installed.  All three build without warnings.  Sizes:
@@ -86,12 +89,12 @@ them the fuse rung, 1,074 the bwrap launcher, 452 the landlock rung.
 Using it
 --------
 
-    ./fusebox exec --rung fuse --write "$PWD" -- make
-    ./fusebox exec -v --stats s.jsonl --trap-read --secret ~/.ssh -- sh
-    ./fusebox run -- sh                        # asks on this terminal
-    ./fusebox prompter /tmp/p.sock             # in another terminal:
-    ./fusebox exec --ask unix:/tmp/p.sock -- sh
-    ./fusebox probe
+    build/fusebox exec --rung fuse --write "$PWD" -- make
+    build/fusebox exec -v --stats s.jsonl --trap-read --secret ~/.ssh -- sh
+    build/fusebox run -- sh                    # asks on this terminal
+    build/fusebox prompter /tmp/p.sock         # in another terminal:
+    build/fusebox exec --ask unix:/tmp/p.sock -- sh
+    build/fusebox probe
 
 The default rung of `fusebox exec` is seccomp, as in libfusebox exec.
 FUSEBOX_BIN=/path/fusebox makes the Python libfusebox start this binary
@@ -100,8 +103,8 @@ instead of itself, so a Python session or test drives the C sandbox.
 Testing
 -------
 
-    sh tests/cmp.sh      # FBX_C=./fusebox-x86_64 to check the static build
-    python3 tests/ptycmp.py
+    sh tests/c/cmp.sh    # FBX_C=build/fusebox-x86_64: the static build
+    python3 tests/c/ptycmp.py
 
 cmp.sh runs seventeen cases in each rung of $RUNGS (exit status, death by
 signal, writes inside and outside --write, symlink, rename and hard-link
@@ -123,19 +126,19 @@ Results on the development host (RHEL 9, kernel 5.14, no Landlock): all
 refusing in both), with the glibc and with the static musl build; the
 fuse cases also agree under LVSB_BWRAP=1; all eleven ptycmp.py scenarios
 agree, also with the static build under bwrap.  The Python suite
-(tests/test_libfusebox.py) passes 15 of 15 with FUSEBOX_BIN set to the C
-binary.
+(tests/python/test_libfusebox.py) passes 15 of 15 with FUSEBOX_BIN set
+to the C binary.
 
 
 Performance
 -----------
 
-    python3 tests/perf.py [--reps N] [--runs N] [--rungs R,R] [-o FILE]
+    python3 bench/perf.py [--reps N] [--runs N] [--rungs R,R] [-o FILE]
 
 measures at two levels and prints a table for each that sets native runs
 beside the Python and the C sandbox in each rung (default seccomp and
 fuse), every sandboxed cell with its multiple of native.  Syscall level:
-tests/sysbench.c (built with cc) times single operations, launched 50
+bench/sysbench.c (built with cc) times single operations, launched 50
 times per variant; mean and standard deviation per operation.  Tasks:
 bench.py's workloads below, 10 runs each; mean and standard deviation of
 the wall time of the whole launch.  A full run takes 1.5 minutes here.
@@ -144,7 +147,7 @@ native, mkdir+rmdir 63 and 41 us against 9 us; what the filter never
 traps (getpid, stat, pread, pwrite) stays at native speed, and FUSE adds
 8 to 11 us to a 4 KiB pwrite.
 
-    python3 tests/bench.py [-n RUNS] [-t THREADS] [--fuse] [-o FILE.jsonl]
+    python3 bench/bench.py [-n RUNS] [-t THREADS] [--fuse] [-o FILE.jsonl]
 
 runs each workload bare, under each implementation's seccomp rung with its
 default policy (emulate, reads trapped), under --mode allow (filter

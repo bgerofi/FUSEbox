@@ -14,7 +14,7 @@ the one --write directory.  The *-here workloads read $SRC, one copy of
 first run.  Workloads on /etc and /usr do not reach FUSE at all: they
 show the seccomp side of the fuse rung.
 
-Usage: python3 c/tests/bench.py [-n RUNS] [-o FILE.jsonl] [WORKLOAD...]
+Usage: python3 bench/bench.py [-n RUNS] [-o FILE.jsonl] [WORKLOAD...]
 One line per workload and variant: median wall time of the whole launch,
 the supervised child's wall time, notifications served and the handler
 time per notification, both from the implementation's --stats record.
@@ -29,10 +29,9 @@ import sys
 import tempfile
 import time
 
-TOP = os.path.dirname(os.path.dirname(os.path.dirname(
-    os.path.abspath(__file__))))
+TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = [sys.executable, "-m", "libfusebox"]
-C = [os.environ.get("FBX_C", os.path.join(TOP, "c", "fusebox"))]
+C = [os.environ.get("FBX_C", os.path.join(TOP, "build", "fusebox"))]
 
 WORKLOADS = [
     ("cat-x200", "for i in $(seq 200); do cat /etc/hostname; done"
@@ -73,7 +72,7 @@ def run_once(impl, extra, script, label, threads, base):
         os.mkdir(ok)
         sf = os.path.join(d, "stats.jsonl")
         env = dict(os.environ, LVSB_LABEL=label,
-                   PYTHONPATH=os.path.join(TOP, "src"))
+                   PYTHONPATH=os.path.join(TOP, "src", "python"))
         if impl is None:
             argv = ["sh", "-c", script]
         else:

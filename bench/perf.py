@@ -24,7 +24,7 @@ Run directories go under --base (default HOME, which the fuse rung
 serves through FUSE; /tmp would stay native there).  -o appends one JSON
 line per cell with all its samples.
 
-Usage: python3 c/tests/perf.py [--reps N] [--iters N] [--runs N]
+Usage: python3 bench/perf.py [--reps N] [--iters N] [--runs N]
            [--rungs R,R] [--no-syscalls] [--no-tasks] [-o FILE] [NAME...]
 NAMEs select syscall tests and task workloads by name.
 """
@@ -85,7 +85,8 @@ def sysbench_once(a, exe, impl, extra, tests, label):
         if impl is not None:
             argv = (impl + ["exec", "--write", ok, "--threads", str(a.t)]
                     + extra + ["--"] + argv)
-        env = dict(os.environ, PYTHONPATH=os.path.join(bench.TOP, "src"))
+        env = dict(os.environ,
+                   PYTHONPATH=os.path.join(bench.TOP, "src", "python"))
         p = subprocess.run(argv, cwd=d, env=env, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, universal_newlines=True)
         if p.returncode != 0:
