@@ -257,9 +257,11 @@ void config_apply(fbx_opts *o, const jval *d)
 {
     const jval *v;
     strvec *lists[] = {&o->connect, &o->write, &o->secret, &o->protect_read,
-                       &o->read_ok, &o->gate, &o->protect_write};
+                       &o->read_ok, &o->gate, &o->protect_write,
+                       &o->deny_exec, &o->ask_exec};
     static const char *const names[] = {"connect", "write", "secret",
-        "protect_read", "read_ok", "gate", "protect_write"};
+        "protect_read", "read_ok", "gate", "protect_write", "deny_exec",
+        "ask_exec"};
     size_t i;
     if ((v = json_get(d, "rung")) && v->t == J_STR && !(o->explicit_ & EX_RUNG))
         o->rung = v->s;
@@ -434,6 +436,7 @@ int cmd_rules(int argc, char **argv, const char *prog)
     static const char *const PRESETS[] = {
         "rung", "sockets", "read_via", "timeout", "connect", "write",
         "secret", "protect_read", "read_ok", "gate", "protect_write",
+        "deny_exec", "ask_exec",
         "trap_read", "no_handoff", "no_guard", "no_trap_exec", NULL};
     const char *cfg = NULL;
     jval *d = NULL, *rules;

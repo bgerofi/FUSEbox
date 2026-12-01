@@ -529,6 +529,18 @@ static int exec_kernel_fails(int e)
            e == EBADF || e == EFAULT;
 }
 
+/* R1: what FUSE serves, it decides to run on the kernel's own open of the
+ * file, which no path trick can race; asking here too would ask twice. */
+static int fuse_decides(const char *t)
+{
+    if (sv_has(&SUP.exec_files, t))
+        return 1;
+    for (size_t i = 0; i < SUP.fuse_exec.n; i++)
+        if (!strncmp(t, SUP.fuse_exec.v[i], strlen(SUP.fuse_exec.v[i])))
+            return 1;
+    return 0;
+}
+
 static int h_exec(sc_req *rq)
 {
     uint64_t *a = rq->a;
@@ -573,6 +585,8 @@ pinned:
         sc_oserr(rq);
         goto failed;
     }
+    if (fuse_decides(t))
+        return sc_cont_valid(rq);
     rq->argv = read_argv(rq, at ? a[2] : a[1]);
     int ok = sc_gate(rq, K_EXEC, t, sc_fresh(&st));
     free((char *)rq->argv);

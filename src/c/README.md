@@ -40,6 +40,17 @@ LVSB_BWRAP=1 forces that launcher, as in Python.  The rung's seccomp side
 supervisor above; since the child's cwd and fds name paths in its own
 view, that supervisor resolves them through the host's /proc links.
 
+Programs under an exec rule (--deny-exec, --ask-exec, or a config's
+exec rules) are served by one more gate, execute-only, and bound over
+their own paths, as in Python.  The kernel's open to run one carries
+FMODE_EXEC and is decided there, on the very file, so neither a symlink
+swap nor a loader (ld.so /usr/bin/ssh) gets past the rule, and any other
+open of it (cp, cat) is refused.  The ELF loader itself stays with the
+exec trap, since the kernel opens it that way for every dynamic program.
+An exec in a gated tree is decided the same way, so a file written in
+this session asks there without a race; one in the native scratch dirs
+is still checked only by the trap.
+
 The landlock rung (landlock.c) builds the same ruleset as landlock.py:
 reads are allowed everywhere but beneath the protected paths (carved out
 by granting each sibling on the way down), the sandbox's own ttys and the

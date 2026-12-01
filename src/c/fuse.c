@@ -48,6 +48,11 @@
 #define FOPEN_NOFLUSH (1 << 5)
 #endif
 #define OPEN_FLAGS (FOPEN_KEEP_CACHE | FOPEN_NOFLUSH)
+/* The kernel's open of a file it is about to run (__FMODE_EXEC). */
+#define FMODE_EXEC 040
+/* After an allowed exec of an execute-only program, its process may open
+ * it once more for this long: an interpreter reading its script. */
+#define GRANT_S 5.0
 
 #define SSH_CONFIG "/etc/ssh/ssh_config"
 #define SSH_CONFIG_D "/etc/ssh/ssh_config.d"
@@ -232,6 +237,9 @@ typedef struct view {
     const char *argv0;
     sshf *ssh;
     int nssh;
+    strvec exec_files;           /* served execute-only (policy_exec_only) */
+    double fresh_since;          /* < 0: unset */
+    int trap_exec;
 } view;
 
 /* Readers per gate at most: the fds of one gate go in one message. */
@@ -241,6 +249,8 @@ typedef struct node { char *path; int64_t nlookup; uint64_t dev, ino; } node;
 typedef struct ofile { int fd, wr; } ofile;
 typedef struct dent { char *name; uint64_t ino; uint32_t type; } dent;
 typedef struct dlist { dent *v; size_t n, cap; } dlist;
+
+typedef struct grant { uint32_t pid; uint64_t nid; double until; } grant;
 
 struct server;
 struct worker;
@@ -254,6 +264,12 @@ typedef struct gate {
     struct worker *w;            /* its readers */
     int nw, stop, exited;        /* stop, exited: atomic */
     int *spare, nspare;          /* clones of fd the child made */
+    /* The execute-only gate: its programs, named "0".."n-1" at its root,
+     * and the opens an allowed exec grants (under lock). */
+    int exec;
+    const strvec *xfiles;
+    grant *grants;
+    size_t ngrants, capgrants;
 } gate;
 
 /* The call a thread serves.  Its reply goes to the fd it was read from:
@@ -607,8 +623,9 @@ static void park(server *s, gate *g, char *key);
 
 /* 0: go on; an errno; or PARK: the call T serves waits under the question
  * (on_answers replies to it).  Parking happens under plock together with
- * the question, so an answer, however fast, finds its waiters. */
-static int need(gate *g, int kind, const char *p)
+ * the question, so an answer, however fast, finds its waiters.  fresh: p
+ * was written in this session (an exec of it always asks). */
+static int need(gate *g, int kind, const char *p, int fresh)
 {
     server *s = g->srv;
     char *key = xasprintf("%d%s", kind, p);
@@ -616,7 +633,7 @@ static int need(gate *g, int kind, const char *p)
         free(key);
         return 0;
     }
-    int d = policy_decide(s->b->pol, kind, p, 0);
+    int d = policy_decide(s->b->pol, kind, p, fresh);
     if (d == D_ALLOW) {
         free(key);
         return 0;
@@ -635,7 +652,7 @@ static int need(gate *g, int kind, const char *p)
         a->s = s;
         a->key = xstrdup(key);
         r = broker_request(s->b, kind, p, have ? &pi.ri : NULL, answered,
-                           a, 0);
+                           a, fresh);
         if (r != R_PENDING) {
             free(a->key);
             free(a);
@@ -656,12 +673,26 @@ static int need_write(gate *g, const char *p)
 {
     if (under_any(p, &g->srv->o->ro_fuse))
         return EROFS;
-    return need(g, K_WRITE, p);
+    return need(g, K_WRITE, p, 0);
 }
 
 static int need_read(gate *g, const char *p)
 {
-    return g->srv->o->ask_read ? need(g, K_READ, p) : 0;
+    return g->srv->o->ask_read ? need(g, K_READ, p, 0) : 0;
+}
+
+/* The kernel opens p to run it: decided on the very file it will run, so
+ * no symlink swap or other path trick gets past it.  A file written in
+ * this session asks: by inode when a gate wrote it, else by ctime, which
+ * cannot be set back. */
+static int need_exec(gate *g, const char *p, const struct stat *st)
+{
+    const view *o = g->srv->o;
+    double ct = (double)st->st_ctim.tv_sec + st->st_ctim.tv_nsec / 1e9;
+    int fresh = o->trap_exec &&
+        (dis_has(&SUP.fuse_inos, st->st_dev, st->st_ino) ||
+         (o->fresh_since >= 0 && ct >= o->fresh_since));
+    return need(g, K_EXEC, p, fresh);
 }
 
 static char *name_at(const unsigned char *b, size_t n, size_t off)
@@ -1048,9 +1079,18 @@ static int op_open(gate *g, const struct fuse_in_header *h,
     if (r)
         return r;
     int fd = open(p, (int)(flags & ~(uint32_t)(O_CREAT | O_EXCL | O_NOCTTY |
-                                              O_DIRECT)) | O_CLOEXEC);
+                                              O_DIRECT | FMODE_EXEC)) |
+                  O_CLOEXEC);
     if (fd < 0)
         return OSERR;
+    if (flags & FMODE_EXEC) {
+        struct stat st;
+        r = fstat(fd, &st) != 0 ? OSERR : need_exec(g, p, &st);
+        if (r) {
+            close(fd);
+            return r;
+        }
+    }
     if (wr)
         wrote_fd(fd);
     struct fuse_open_out o;
@@ -1378,6 +1418,133 @@ static opfn op_of(uint32_t op)
     return NULL;
 }
 
+/* ---- the execute-only gate ----
+ * The programs a rule keeps from running unasked (policy_exec_only),
+ * served execute-only and bound over their own paths.  The kernel's open
+ * to run one carries FMODE_EXEC and is decided here, on the very file;
+ * any other open is refused, so the program can neither be copied out nor
+ * run by a loader that reads it (ld.so /usr/bin/ssh).  A process allowed
+ * to run one may open it once more within GRANT_S: an interpreter reading
+ * the script it was started for. */
+
+/* "0".."n-1" as an index below n, else -1. */
+static long xindex(const char *s, size_t n)
+{
+    size_t len = strlen(s);
+    if (!len || len > 9 || (s[0] == '0' && len > 1))
+        return -1;
+    long v = 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9')
+            return -1;
+        v = v * 10 + (*s - '0');
+    }
+    return (size_t)v < n ? v : -1;
+}
+
+/* With g->lock held: pid may open nid once more until now + GRANT_S. */
+static void grant_put(gate *g, uint32_t pid, uint64_t nid, double now)
+{
+    size_t i, k = 0;
+    if (g->ngrants > 1024) {
+        for (i = 0; i < g->ngrants; i++)
+            if (g->grants[i].until > now)
+                g->grants[k++] = g->grants[i];
+        g->ngrants = k;
+    }
+    for (i = 0; i < g->ngrants && g->grants[i].pid != pid; i++)
+        ;
+    if (i == g->ngrants) {
+        if (g->ngrants == g->capgrants) {
+            g->capgrants = g->capgrants ? 2 * g->capgrants : 16;
+            g->grants = xrealloc(g->grants,
+                                 g->capgrants * sizeof *g->grants);
+        }
+        g->ngrants++;
+    }
+    g->grants[i].pid = pid;
+    g->grants[i].nid = nid;
+    g->grants[i].until = now + GRANT_S;
+}
+
+/* With g->lock held: takes pid's grant; whether it covers nid now. */
+static int grant_take(gate *g, uint32_t pid, uint64_t nid, double now)
+{
+    for (size_t i = 0; i < g->ngrants; i++)
+        if (g->grants[i].pid == pid) {
+            grant x = g->grants[i];
+            g->grants[i] = g->grants[--g->ngrants];
+            return x.nid == nid && x.until >= now;
+        }
+    return 0;
+}
+
+static int xop_lookup(gate *g, const struct fuse_in_header *h,
+                      const unsigned char *b, size_t n)
+{
+    char *name = name_at(b, n, 0);
+    long i = h->nodeid == 1 ? xindex(name, g->xfiles->n) : -1;
+    free(name);
+    if (i < 0)
+        return ENOENT;
+    const char *p = g->xfiles->v[i];
+    struct stat st;
+    if (stat(p, &st) != 0)
+        return OSERR;
+    struct fuse_entry_out e;
+    entry_of(g, p, &st, &e);
+    reply(g, h->unique, &e, sizeof e);
+    return 0;
+}
+
+static int xop_open(gate *g, const struct fuse_in_header *h,
+                    const unsigned char *b, size_t n)
+{
+    uint32_t flags;
+    NEED(sizeof flags);
+    memcpy(&flags, b, sizeof flags);
+    PATH(p, h->nodeid);
+    if (h->nodeid == 1 || (flags & 3) != O_RDONLY || (flags & O_TRUNC))
+        return EACCES;
+    double now = now_wall();
+    if (flags & FMODE_EXEC) {
+        int r = need(g, K_EXEC, p, 0);
+        if (r)
+            return r;
+        pthread_mutex_lock(&g->lock);
+        grant_put(g, h->pid, h->nodeid, now);
+        pthread_mutex_unlock(&g->lock);
+    } else {
+        pthread_mutex_lock(&g->lock);
+        int ok = grant_take(g, h->pid, h->nodeid, now);
+        pthread_mutex_unlock(&g->lock);
+        if (!ok)
+            return EACCES;
+    }
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return OSERR;
+    struct fuse_open_out o;
+    memset(&o, 0, sizeof o);
+    o.fh = add_file(g, fd, 0);
+    o.open_flags = OPEN_FLAGS;
+    reply(g, h->unique, &o, sizeof o);
+    return 0;
+}
+
+static opfn xop_of(uint32_t op)
+{
+    switch (op) {
+    case FUSE_LOOKUP: return xop_lookup;
+    case FUSE_OPEN: return xop_open;
+    case FUSE_INIT: case FUSE_DESTROY: case FUSE_FORGET:
+    case FUSE_BATCH_FORGET: case FUSE_GETATTR: case FUSE_READ:
+    case FUSE_RELEASE: case FUSE_INTERRUPT:
+        return op_of(op);
+    }
+    return NULL;
+}
+
 /* ---- the server ---- */
 
 /* Ops on a file already open, and the ones the kernel sends of its own:
@@ -1428,7 +1595,7 @@ static void handle(gate *g, const struct fuse_in_header *h,
         gate_err(g, h->unique, EACCES);
         return;
     }
-    opfn fn = op_of(h->opcode);
+    opfn fn = g->exec ? xop_of(h->opcode) : op_of(h->opcode);
     if (!fn) {
         gate_err(g, h->unique, ENOSYS);
         return;
@@ -1487,6 +1654,9 @@ static void gate_close(gate *g)
     free(g->spare);
     g->spare = NULL;
     g->nspare = 0;
+    free(g->grants);
+    g->grants = NULL;
+    g->ngrants = g->capgrants = 0;
     close(g->fd);
     pthread_mutex_lock(&g->lock);
     for (size_t i = 0; i < g->files.cap; i++)
@@ -1573,10 +1743,11 @@ static void start_workers(server *s)
     int n = s->nthreads > 1 ? s->nthreads : 1;
     for (int i = 0; i < s->ngates; i++) {
         gate *g = &s->gates[i];
-        g->w = xcalloc((size_t)n, sizeof *g->w);
-        g->nw = n;
+        int m = g->exec ? 1 : n;     /* the child sends no clones of it */
+        g->w = xcalloc((size_t)m, sizeof *g->w);
+        g->nw = m;
         int up = 0;
-        for (int k = 0; k < n; k++) {
+        for (int k = 0; k < m; k++) {
             worker *w = &g->w[k];
             w->g = g;
             w->fd = k ? clone_dev(g) : g->fd;
@@ -1933,20 +2104,22 @@ typedef struct srvarg { server *s; int src, sig_r; int *fds; } srvarg;
 
 /* Takes the /dev/fuse fds of each gate from the child, one message per
  * gate: its fd, then clones of it for its other readers (or as mounted on
- * the host, fds), then serves them. */
+ * the host, fds), then serves them.  The execute-only gate, when there is
+ * one, comes last. */
 static void *serve_main(void *arg)
 {
     srvarg *a = arg;
     server *s = a->s;
     int nf = (int)s->o->fuse.n, got = 0;
-    int *fds = xcalloc((size_t)nf, sizeof *fds);
-    int **spare = xcalloc((size_t)nf, sizeof *spare);
-    int *nspare = xcalloc((size_t)nf, sizeof *nspare);
+    int want = nf + (s->o->exec_files.n ? 1 : 0);
+    int *fds = xcalloc((size_t)want, sizeof *fds);
+    int **spare = xcalloc((size_t)want, sizeof *spare);
+    int *nspare = xcalloc((size_t)want, sizeof *nspare);
     if (a->fds) {
-        memcpy(fds, a->fds, (size_t)nf * sizeof *fds);
-        got = nf;
+        memcpy(fds, a->fds, (size_t)want * sizeof *fds);
+        got = want;
     }
-    while (!a->fds && got < nf) {
+    while (!a->fds && got < want) {
         char c;
         struct iovec iov;
         union {
@@ -1985,7 +2158,7 @@ static void *serve_main(void *arg)
     }
     if (!a->fds)
         close(a->src);
-    if (got != nf) {
+    if (got != want) {
         for (int i = 0; i < got; i++) {
             close(fds[i]);
             for (int k = 0; k < nspare[i]; k++)
@@ -1997,12 +2170,17 @@ static void *serve_main(void *arg)
         free(nspare);
         return NULL;
     }
-    s->gates = xcalloc((size_t)nf, sizeof *s->gates);
-    s->ngates = nf;
-    for (int i = 0; i < nf; i++) {
-        gate_init(&s->gates[i], s, fds[i], s->o->fuse.v[i]);
-        s->gates[i].spare = spare[i];
-        s->gates[i].nspare = nspare[i];
+    s->gates = xcalloc((size_t)want, sizeof *s->gates);
+    s->ngates = want;
+    for (int i = 0; i < want; i++) {
+        gate *g = &s->gates[i];
+        gate_init(g, s, fds[i], i < nf ? s->o->fuse.v[i] : "/");
+        g->spare = spare[i];
+        g->nspare = nspare[i];
+        if (i >= nf) {
+            g->exec = 1;
+            g->xfiles = &s->o->exec_files;
+        }
     }
     free(fds);
     free(spare);
@@ -2574,6 +2752,39 @@ static int send_fds(int sock, const int *fds, int n)
     return sendmsg(sock, &mh, 0) == 1 ? 0 : -1;
 }
 
+/* Mounts the execute-only programs' gate on /tmp for a moment, hands its
+ * fd to the server, and takes a detached bind of each program from it,
+ * for build_view to move over the program's own path once nothing else
+ * is mounted on top. */
+static int *exec_gate(view *o, int sock, unsigned uid, unsigned gid)
+{
+    const char *a0 = o->argv0;
+    char opts[160], p[64], what[PATH_MAX + 64];
+    int fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        vfail(a0, "open /dev/fuse");
+    snprintf(opts, sizeof opts, "fd=%d,rootmode=40000,user_id=%u,"
+             "group_id=%u,allow_other", fd, uid, gid);
+    if (mount("fusebox-exec", "/tmp", "fuse",
+              MS_RDONLY | MS_NOSUID | MS_NODEV, opts) != 0)
+        vfail(a0, "mount the execute-only gate");
+    if (send_fds(sock, &fd, 1) != 0)
+        vfail(a0, "send the fuse fd");
+    close(fd);
+    int *out = xcalloc(o->exec_files.n, sizeof *out);
+    for (size_t i = 0; i < o->exec_files.n; i++) {
+        snprintf(p, sizeof p, "/tmp/%zu", i);
+        out[i] = (int)syscall(SYS_open_tree, AT_FDCWD, p,
+                              OPEN_TREE_CLONE | O_CLOEXEC);
+        if (out[i] < 0) {
+            snprintf(what, sizeof what, "open_tree %s", o->exec_files.v[i]);
+            vfail(a0, what);
+        }
+    }
+    umount2("/tmp", MNT_DETACH);
+    return out;
+}
+
 /* The new namespaces: the host read-only, the scratch dirs as they are,
  * a FUSE gate over each gated tree (its fd goes to the server), and a
  * private devpts under the descriptor guard. */
@@ -2641,6 +2852,7 @@ static void build_view(view *o, int sock)
         for (int k = 0; k < n; k++)
             close(fds[k]);
     }
+    int *xclones = o->exec_files.n ? exec_gate(o, sock, uid, gid) : NULL;
     for (size_t i = 0; i < nc; i++) {
         if (syscall(SYS_move_mount, clones[i], "", AT_FDCWD, o->natives.v[i],
                     MOVE_MOUNT_F_EMPTY_PATH) != 0) {
@@ -2649,6 +2861,16 @@ static void build_view(view *o, int sock)
         }
         close(clones[i]);
     }
+    for (size_t i = 0; i < o->exec_files.n; i++) {  /* last: uncovered */
+        if (syscall(SYS_move_mount, xclones[i], "", AT_FDCWD,
+                    o->exec_files.v[i], MOVE_MOUNT_F_EMPTY_PATH) != 0) {
+            snprintf(what, sizeof what, "execute-only %s",
+                     o->exec_files.v[i]);
+            vfail(a0, what);
+        }
+        close(xclones[i]);
+    }
+    free(xclones);
     if (o->private_pts) {
         if (mount("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC,
                   "newinstance,ptmxmode=0666,mode=0620") != 0)
@@ -2719,6 +2941,24 @@ int fuse_run(fbx_opts *opts, broker *b)
     ssh_collect(o, getuid());
     if (opts->fresh_since < 0)
         opts->fresh_since = now_wall();
+    o->fresh_since = opts->fresh_since;
+    o->trap_exec = opts->trap_exec;
+    policy_exec_only(b->pol, &o->exec_files);
+    for (size_t i = 0; i < o->fuse.n; i++)
+        sv_push(&opts->fuse_exec_dirs, o->fuse.v[i]);
+    for (size_t i = 0; i < o->exec_files.n; i++)
+        sv_push(&opts->exec_files, o->exec_files.v[i]);
+    if (o->exec_files.n && !o->quiet) {
+        sbuf xs = {0};
+        for (size_t i = 0; i < o->exec_files.n; i++) {
+            if (i)
+                sb_puts(&xs, ", ");
+            sb_puts(&xs, o->exec_files.v[i]);
+        }
+        flog("execute-only: %s", sb_str(&xs));
+        sb_free(&xs);
+    }
+    size_t ng = o->fuse.n + (o->exec_files.n ? 1 : 0);
     mode_t old = umask(0);
     bw_launch *bw = NULL;
     strvec ssh = {0};            /* bw keeps a pointer: lives to bw_close */
@@ -2728,8 +2968,8 @@ int fuse_run(fbx_opts *opts, broker *b)
         for (int i = 0; i < o->nssh; i++)
             sv_push(&ssh, o->ssh[i].dst);
         bw = bw_new(opts->cmd, old, &o->fuse, &o->natives, o->private_pts,
-                    &ssh);
-        gfds = xcalloc(o->fuse.n, sizeof *gfds);
+                    &ssh, &o->exec_files);
+        gfds = xcalloc(ng, sizeof *gfds);
         char err[1024];
         if (bw_mount_gates(bw, gfds, err, sizeof err) != 0) {
             umask(old);
@@ -2746,7 +2986,7 @@ int fuse_run(fbx_opts *opts, broker *b)
         pipe2(ap, O_NONBLOCK | O_CLOEXEC) != 0) {
         fbx_warn("R1: %s; nothing ran", strerror(errno));
         if (bw) {
-            for (size_t i = 0; i < o->fuse.n; i++)
+            for (size_t i = 0; i < ng; i++)
                 close(gfds[i]);
             bw_close(bw);
         } else {
@@ -2775,7 +3015,7 @@ int fuse_run(fbx_opts *opts, broker *b)
     if (pthread_create(&th, NULL, serve_main, sa) != 0) {
         fbx_warn("R1: cannot start the server thread; nothing ran");
         if (bw) {
-            for (size_t i = 0; i < o->fuse.n; i++)
+            for (size_t i = 0; i < ng; i++)
                 close(gfds[i]);
             bw_close(bw);
         }

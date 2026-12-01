@@ -655,7 +655,7 @@ struct bw_launch {
     int lockfd;
     char **cmd;
     mode_t umask;
-    const strvec *fuse, *natives, *ssh;
+    const strvec *fuse, *natives, *ssh, *exec_files;
     int private_pts;
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -665,7 +665,8 @@ struct bw_launch {
 };
 
 bw_launch *bw_new(char **cmd, mode_t umask, const strvec *fuse,
-                  const strvec *natives, int private_pts, const strvec *ssh)
+                  const strvec *natives, int private_pts, const strvec *ssh,
+                  const strvec *exec_files)
 {
     bw_launch *l = xcalloc(1, sizeof *l);
     l->bwrap = find_bwrap();
@@ -677,6 +678,7 @@ bw_launch *bw_new(char **cmd, mode_t umask, const strvec *fuse,
     l->fuse = fuse;
     l->natives = natives;
     l->ssh = ssh;
+    l->exec_files = exec_files;
     l->private_pts = private_pts;
     pthread_mutex_init(&l->mu, NULL);
     pthread_cond_init(&l->cv, NULL);
@@ -729,9 +731,10 @@ int bw_mount_gates(bw_launch *l, int *fds, char *err, size_t n)
     snprintf(pid, sizeof pid, "%d", (int)getpid());
     l->top = path_join(l->base, pid);
     size_t got = 0;
+    size_t ng = l->fuse->n + (l->exec_files && l->exec_files->n ? 1 : 0);
     if (private_dir(l->top, err, n) != 0)
         goto fail;
-    for (size_t i = 0; i < l->fuse->n; i++) {
+    for (size_t i = 0; i < ng; i++) {
         char g[32];
         snprintf(g, sizeof g, "g%zu", i);
         char *p = path_join(l->top, g);
@@ -866,6 +869,13 @@ pid_t bw_spawn(void *arg, int sock, const sc_prog *prog)
         push3(&a, "--bind", l->mounts.v[i], l->fuse->v[i]);
     for (size_t i = 0; i < l->natives->n; i++)
         push3(&a, "--bind", l->natives->v[i], l->natives->v[i]);
+    /* Last: nothing may cover them. */
+    for (size_t i = 0; l->exec_files && l->mounts.n > l->fuse->n &&
+                       i < l->exec_files->n; i++) {
+        char *src = xasprintf("%s/%zu", l->mounts.v[l->fuse->n], i);
+        push3(&a, "--ro-bind", src, l->exec_files->v[i]);
+        free(src);
+    }
     /* Gates other runs mount later would propagate in (/ is a slave);
      * their servers refuse us, but they need not show either. */
     push3(&a, "--tmpfs", l->base, "--remount-ro");

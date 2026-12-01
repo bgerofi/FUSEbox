@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 void opts_init(fbx_opts *o)
@@ -112,7 +113,17 @@ broker *make_broker(fbx_opts *o)
     po.connect_default = o->sockets && !strcmp(o->sockets, "ask") ? D_ASK
                                                                   : D_DENY;
     po.save_config = cfg_real && o->save_config ? cfg_real : NULL;
+    po.deny_exec = o->deny_exec;
+    po.ask_exec = o->ask_exec;
     policy_init(pol, &po);
+    for (i = 0; i < o->deny_exec.n + o->ask_exec.n; i++) {
+        const char *x = i < o->deny_exec.n ? o->deny_exec.v[i]
+                                           : o->ask_exec.v[i - o->deny_exec.n];
+        struct stat st;
+        if (stat(x, &st) == 0 && S_ISDIR(st.st_mode))
+            fbx_warn("--deny-exec/--ask-exec names programs; %s is a "
+                     "directory and is not covered", x);
+    }
     if (o->config_rules) unused += policy_load_rules(pol, o->config_rules);
     if (o->rules_b64) {
         size_t len;

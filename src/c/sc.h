@@ -77,6 +77,9 @@ typedef struct sc_sup {
     diset written, fuse_inos;
     int has_since;
     double since;
+    /* R1: what FUSE serves, it decides to run on the kernel's own open
+     * of the file (fuse_exec: each gated tree with a trailing "/") */
+    strvec fuse_exec, exec_files;
     dev_t ttys[64];
     int nttys;
     int (*kernel_ok)(const char *t, int entry);

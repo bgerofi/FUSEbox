@@ -65,6 +65,9 @@ static const char EXEC_OPTS[] =
     "  --config FILE  --save-config  --write DIR  --protect-write PATH\n"
     "  --secret PATH  --protect-read PATH  --read-ok PATH  --connect ADDR\n"
     "  --gate DIR  --policy FILE  --rules-b64 B64  --ask MODE\n"
+    "  --deny-exec PROG  --ask-exec PROG (the fuse rung also keeps PROG "
+    "from being\n"
+    "  read or copied)\n"
     "  --timeout SEC  --log FILE  --no-handoff  --sockets {deny,ask}\n"
     "exec:\n"
     "  --rung {auto,fuse,landlock,seccomp}  --mode {emulate,check,allow,none}\n"
@@ -173,6 +176,10 @@ static void parse_exec(fbx_opts *o, int argc, char **argv)
             sv_push(&o->protect_read, v);
         else if (opt_val(argc, argv, &i, "--read-ok", &v))
             sv_push(&o->read_ok, v);
+        else if (opt_val(argc, argv, &i, "--deny-exec", &v))
+            sv_push(&o->deny_exec, v);
+        else if (opt_val(argc, argv, &i, "--ask-exec", &v))
+            sv_push(&o->ask_exec, v);
         else if (opt_val(argc, argv, &i, "--connect", &v))
             sv_push(&o->connect, v);
         else if (opt_val(argc, argv, &i, "--gate", &v))

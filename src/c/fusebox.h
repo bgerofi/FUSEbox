@@ -3,7 +3,7 @@
 #define FBX_FUSEBOX_H
 #include "broker.h"
 
-#define FBX_VERSION "0.1.0-c"
+#define FBX_VERSION "0.1.1-c"
 
 /* Bits of fbx_opts.explicit_: options given on the command line, which a
  * --config preset must not override (port of TrackStoreAction). */
@@ -18,6 +18,7 @@ typedef struct fbx_opts {
     const char *config;
     int save_config;
     strvec write, protect_write, secret, protect_read, read_ok, connect;
+    strvec deny_exec, ask_exec;  /* exact exec rules: deny, ask */
     strvec gate;                 /* extra gated write roots (rules) */
     const char *policy, *rules_b64, *ask, *log, *sockets;
     double timeout;
@@ -40,6 +41,9 @@ typedef struct fbx_opts {
      * write itself (entry: it makes, removes or renames t); NULL: yes */
     int (*kernel_ok)(const char *t, int entry);
     double fresh_since;          /* < 0: unset */
+    /* R1: the programs served execute-only (policy_exec_only) and the
+     * gated trees; FUSE decides their execs, so the trap skips them. */
+    strvec exec_files, fuse_exec_dirs;
     char **cmd;
     int ncmd;
 } fbx_opts;

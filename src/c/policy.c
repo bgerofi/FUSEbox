@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 const char *const KIND_NAMES[K_N] = {"read", "write", "exec", "connect"};
@@ -324,6 +325,15 @@ void policy_init(policy *p, const policy_opts *o)
     TREE_CANON(o->read_ok, K_READ, D_ALLOW)
     TREE_CANON(o->write, K_WRITE, D_ALLOW)
 #undef TREE_CANON
+#define EXACT_CANON(vec, kind, dec) \
+    for (i = 0; i < (vec).n; i++) { \
+        char *c_ = canon((vec).v[i]); \
+        rmap_put(&p->exact, kind, c_, dec); \
+        free(c_); \
+    }
+    EXACT_CANON(o->ask_exec, K_EXEC, D_ASK)
+    EXACT_CANON(o->deny_exec, K_EXEC, D_DENY)
+#undef EXACT_CANON
     for (i = 0; i < o->connect.n; i++) {
         const char *c = o->connect.v[i];
         if (c[0] == '@') rmap_put(&p->exact, K_CONNECT, c, D_ALLOW);
@@ -603,4 +613,46 @@ int policy_decide(policy *p, int kind, const char *path, int fresh)
     r = decide_locked(p, kind, path, fresh);
     pthread_mutex_unlock(&p->lock);
     return r;
+}
+
+int is_loader(const char *name)
+{
+    static const char re_s[] = "^ld(64)?([-.][^/]*)?\\.so(\\.[0-9]+)*$";
+    regex_t re;
+    int r;
+    if (regcomp(&re, re_s, REG_EXTENDED | REG_NOSUB))
+        fbx_die("cannot compile loader pattern");
+    r = !regexec(&re, name, 0, NULL, 0);
+    regfree(&re);
+    return r;
+}
+
+static int cmp_str(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* Not a loader: the kernel opens it the same way to run every dynamic
+ * program, so its rule stays with the exec trap. */
+void policy_exec_only(policy *p, strvec *out)
+{
+    strvec all = {0};
+    size_t i, n0 = out->n;
+    pthread_mutex_lock(&p->lock);
+    for (i = 0; i < p->exact.cap; i++) {
+        const rslot *s = &p->exact.s[i];
+        if (!s->key || s->key == (char *)1) continue;
+        if (s->key[0] == '0' + K_EXEC && s->dec != D_ALLOW)
+            sv_push(&all, s->key + 2);
+    }
+    pthread_mutex_unlock(&p->lock);
+    for (i = 0; i < all.n; i++) {
+        struct stat st;
+        if (stat(all.v[i], &st) == 0 && S_ISREG(st.st_mode)
+            && !is_loader(path_base(all.v[i])))
+            sv_push(out, all.v[i]);
+    }
+    sv_free(&all);
+    if (out->n > n0)
+        qsort(out->v + n0, out->n - n0, sizeof *out->v, cmp_str);
 }

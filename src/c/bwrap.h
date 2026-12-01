@@ -10,11 +10,14 @@ typedef struct bw_launch bw_launch;
 
 /* One R1 run through bwrap.  fuse: the gated directories in the order of
  * the fds bw_mount_gates returns; natives: scratch dirs bound as they
- * are; ssh: config files to shadow with a read-only copy. */
+ * are; ssh: config files to shadow with a read-only copy; exec_files:
+ * programs bound execute-only from one more gate, mounted last. */
 bw_launch *bw_new(char **cmd, mode_t umask, const strvec *fuse,
-                  const strvec *natives, int private_pts, const strvec *ssh);
-/* One gate per gated directory, mounted on the host by fusermount3;
- * fills fds (as many as fuse has) or returns -1 with err set. */
+                  const strvec *natives, int private_pts, const strvec *ssh,
+                  const strvec *exec_files);
+/* One gate per gated directory, and one for exec_files when there are
+ * any, mounted on the host by fusermount3; fills fds (as many as there
+ * are gates, the execute-only one last) or returns -1 with err set. */
 int bw_mount_gates(bw_launch *l, int *fds, char *err, size_t n);
 /* sc_launch hooks: run the stub under bwrap; drop the host mounts. */
 pid_t bw_spawn(void *l, int sock, const sc_prog *prog);
