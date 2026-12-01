@@ -49,7 +49,9 @@ open of it (cp, cat) is refused.  The ELF loader itself stays with the
 exec trap, since the kernel opens it that way for every dynamic program.
 An exec in a gated tree is decided the same way, so a file written in
 this session asks there without a race; one in the native scratch dirs
-is still checked only by the trap.
+is still checked only by the trap.  At startup the child probes its
+first gate with a failing execve to verify FMODE_EXEC arrives, falling
+back to seccomp exec checks (with a warning) if it does not.
 
 The landlock rung (landlock.c) builds the same ruleset as landlock.py:
 reads are allowed everywhere but beneath the protected paths (carved out

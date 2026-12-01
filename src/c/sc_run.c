@@ -300,12 +300,13 @@ static void child(int sock, int other, const sc_prog *prog, char **argv,
  * prep runs in the child before the filter (the fuse rung's mounts).
  * launch, when given, starts the command another way (R1 through bwrap,
  * whose stub does what child does) and returns the pid to reap; ready
- * runs once the listener is ours, before the command does.  Both get
- * larg.  Returns the pid to reap, or -1 when nothing runs. */
+ * runs once the listener is ours, before the command does.  launch gets
+ * larg and ready gets rarg.  Returns the pid to reap, or -1 when nothing
+ * runs. */
 pid_t sc_start(fbx_opts *o, broker *b, void (*prep)(void *), void *arg,
                int trap_files, double *t0,
-               pid_t (*launch)(void *, int, const sc_prog *),
-               void (*ready)(void *), void *larg)
+               pid_t (*launch)(void *, int, const sc_prog *), void *larg,
+               void (*ready)(void *), void *rarg)
 {
     fbx_nofile_raise();
     sup_init(o, b);
@@ -356,7 +357,7 @@ pid_t sc_start(fbx_opts *o, broker *b, void (*prep)(void *), void *arg,
         int emulate = strcmp(o->mode, "emulate") == 0
                       && (trap_files || o->trap_read);
         SUP.lfd = take_fd(sv[0], stub, emulate ? sc_addfd_send : NULL,
-                          ready, larg);
+                          ready, rarg);
         if (SUP.lfd == -2)
             fbx_warn("this kernel cannot answer a call with an fd in one "
                      "step (SECCOMP_ADDFD_FLAG_SEND, Linux 5.14+), which %s "
@@ -520,7 +521,7 @@ int sc_finish(fbx_opts *o, pid_t pid, double t0, const char *rung)
 int sc_run(fbx_opts *o, broker *b)
 {
     double t0;
-    pid_t pid = sc_start(o, b, NULL, NULL, 1, &t0, NULL, NULL, NULL);
+    pid_t pid = sc_start(o, b, NULL, NULL, 1, &t0, NULL, NULL, NULL, NULL);
     if (pid < 0) {
         fbx_warn("sandbox setup failed; nothing ran");
         return 126;

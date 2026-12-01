@@ -656,6 +656,7 @@ struct bw_launch {
     char **cmd;
     mode_t umask;
     const strvec *fuse, *natives, *ssh, *exec_files;
+    const char *exec_probe;
     int private_pts;
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -666,7 +667,7 @@ struct bw_launch {
 
 bw_launch *bw_new(char **cmd, mode_t umask, const strvec *fuse,
                   const strvec *natives, int private_pts, const strvec *ssh,
-                  const strvec *exec_files)
+                  const strvec *exec_files, const char *exec_probe)
 {
     bw_launch *l = xcalloc(1, sizeof *l);
     l->bwrap = find_bwrap();
@@ -679,6 +680,7 @@ bw_launch *bw_new(char **cmd, mode_t umask, const strvec *fuse,
     l->natives = natives;
     l->ssh = ssh;
     l->exec_files = exec_files;
+    l->exec_probe = exec_probe;
     l->private_pts = private_pts;
     pthread_mutex_init(&l->mu, NULL);
     pthread_cond_init(&l->cv, NULL);
@@ -900,6 +902,10 @@ pid_t bw_spawn(void *arg, int sock, const sc_prog *prog)
         sv_pushn(&a, xasprintf("%llu", nofile));
     else
         sv_push(&a, "-");
+    if (l->exec_probe && l->fuse && l->fuse->n)
+        sv_pushn(&a, xasprintf("%s/%s", l->fuse->v[0], l->exec_probe));
+    else
+        sv_push(&a, "-");
     sv_push(&a, "--");
     for (char **c = l->cmd; *c; c++)
         sv_push(&a, *c);
@@ -1022,22 +1028,38 @@ void bw_close(bw_launch *l)
 }
 
 /* ---- the stub: the command's first process inside the view ----
- * fusebox _stub SOCK HEX NOFILE -- CMD...: install the filter the
- * supervisor built, hand over the listener (the supervisor learns our pid
- * from the socket's credentials and takes it with pidfd_getfd), put back
- * the soft fd limit the supervisor raised (NOFILE, or - when it did not)
- * and exec CMD. */
+ * fusebox _stub SOCK HEX NOFILE [PROBE] -- CMD...: probe PROBE (a
+ * sentinel on the first FUSE gate) with a failing execve if given,
+ * install the filter the supervisor built, hand over the listener (the
+ * supervisor learns our pid from the socket's credentials and takes it
+ * with pidfd_getfd), put back the soft fd limit the supervisor raised
+ * (NOFILE, or - when it did not) and exec CMD. */
 int cmd_stub(int argc, char **argv)
 {
-    if (argc < 5 || strcmp(argv[3], "--") != 0) {
+    const char *probe = "-";
+    char **cmd;
+    if (argc >= 5 && strcmp(argv[3], "--") == 0) {
+        cmd = argv + 4;
+    } else if (argc >= 6 && strcmp(argv[4], "--") == 0) {
+        probe = argv[3];
+        cmd = argv + 5;
+    } else {
         dprintf(2, "libfusebox: cannot start ?: bad stub arguments\n");
         _exit(127);
     }
-    char **cmd = argv + 4;
     const char *nofile = argv[2];
     pid_t parent = getppid();
     int sock = atoi(argv[0]);
     const char *code = argv[1];
+    if (strcmp(probe, "-") != 0) {
+        char *p = xstrdup(probe);
+        char *pa[2] = {p, NULL};
+        char *pe[1] = {NULL};
+        if (execve(p, pa, pe) != 0) {
+            /* always EACCES from the FUSE server */
+        }
+        free(p);
+    }
     if (strcmp(code, "-") != 0) {
         size_t hn = strlen(code);
         size_t n = hn / 2 / sizeof(struct sock_filter);

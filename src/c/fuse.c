@@ -50,6 +50,8 @@
 #define OPEN_FLAGS (FOPEN_KEEP_CACHE | FOPEN_NOFLUSH)
 /* The kernel's open of a file it is about to run (__FMODE_EXEC). */
 #define FMODE_EXEC 040
+/* Synthetic inode used once at startup to verify FMODE_EXEC in FUSE_OPEN. */
+#define PROBE_NID ((uint64_t)1 << 62)
 /* After an allowed exec of an execute-only program, its process may open
  * it once more for this long: an interpreter reading its script. */
 #define GRANT_S 5.0
@@ -238,6 +240,7 @@ typedef struct view {
     sshf *ssh;
     int nssh;
     strvec exec_files;           /* served execute-only (policy_exec_only) */
+    char *exec_probe;            /* startup sentinel name on fuse[0] */
     double fresh_since;          /* < 0: unset */
     int trap_exec;
 } view;
@@ -270,6 +273,7 @@ typedef struct gate {
     const strvec *xfiles;
     grant *grants;
     size_t ngrants, capgrants;
+    const char *probe_name;      /* startup FMODE_EXEC probe on gate 0 */
 } gate;
 
 /* The call a thread serves.  Its reply goes to the fd it was read from:
@@ -334,6 +338,10 @@ typedef struct server {
     int dead, status_set;
     bw_launch *bw;               /* gates mounted from the host (bwrap) */
     int outsiders;               /* atomic */
+    int no_fmode_exec;           /* test hook: LVSB_NO_FMODE_EXEC */
+    int probe_active;            /* atomic: gate 0 accepts probe lookup */
+    int fmode_exec;              /* atomic: 1 if probe saw FMODE_EXEC */
+    int exec_fallback;           /* atomic: 1 when seccomp handles exec */
     ctx cc;                      /* the control thread's, for replays */
 } server;
 
@@ -752,11 +760,35 @@ static int op_destroy(gate *g, const struct fuse_in_header *h,
     return 0;
 }
 
+static void probe_fill_attr(struct fuse_attr *a)
+{
+    memset(a, 0, sizeof *a);
+    a->ino = PROBE_NID;
+    a->mode = S_IFREG | 0555;
+    a->nlink = 1;
+    a->uid = getuid();
+    a->gid = getgid();
+    a->blksize = 4096;
+}
+
 static int op_lookup(gate *g, const struct fuse_in_header *h,
                      const unsigned char *b, size_t n)
 {
     PATH(d, h->nodeid);
     char *name = name_at(b, n, 0);
+    if (h->nodeid == 1 && g->probe_name &&
+        __atomic_load_n(&g->srv->probe_active, __ATOMIC_ACQUIRE) &&
+        strcmp(name, g->probe_name) == 0) {
+        free(name);
+        struct fuse_entry_out e;
+        memset(&e, 0, sizeof e);
+        e.nodeid = PROBE_NID;
+        e.attr_valid = TTL_S;
+        e.attr_valid_nsec = TTL_NS;
+        probe_fill_attr(&e.attr);
+        reply(g, h->unique, &e, sizeof e);
+        return 0;
+    }
     char *p = child_path(d, name);
     free(name);
     struct stat st;
@@ -809,6 +841,15 @@ static int op_getattr(gate *g, const struct fuse_in_header *h,
     struct fuse_getattr_in in;
     NEED(sizeof in);
     memcpy(&in, b, sizeof in);
+    if (h->nodeid == PROBE_NID) {
+        struct fuse_attr_out a;
+        memset(&a, 0, sizeof a);
+        a.attr_valid = TTL_S;
+        a.attr_valid_nsec = TTL_NS;
+        probe_fill_attr(&a.attr);
+        reply(g, h->unique, &a, sizeof a);
+        return 0;
+    }
     ofile *f = (in.getattr_flags & FUSE_GETATTR_FH)
                    ? file_of(g, in.fh) : NULL;
     struct stat st;
@@ -901,6 +942,12 @@ static int op_access(gate *g, const struct fuse_in_header *h,
     uint32_t mask;
     NEED(sizeof mask);
     memcpy(&mask, b, sizeof mask);
+    if (h->nodeid == PROBE_NID) {
+        if (mask & W_OK)
+            return EACCES;
+        reply(g, h->unique, NULL, 0);
+        return 0;
+    }
     PATH(p, h->nodeid);
     if (access(p, (int)(mask & 7)) != 0)
         return EACCES;
@@ -1073,6 +1120,14 @@ static int op_open(gate *g, const struct fuse_in_header *h,
     uint32_t flags;
     NEED(sizeof flags);
     memcpy(&flags, b, sizeof flags);
+    if (g->srv->no_fmode_exec)
+        flags &= ~(uint32_t)FMODE_EXEC;
+    if (h->nodeid == PROBE_NID) {
+        __atomic_store_n(&g->srv->fmode_exec, (flags & FMODE_EXEC) != 0,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&g->srv->probe_active, 0, __ATOMIC_RELEASE);
+        return EACCES;
+    }
     PATH(p, h->nodeid);
     int wr = (flags & 3) != O_RDONLY || (flags & O_TRUNC);
     int r = wr ? need_write(g, p) : need_read(g, p);
@@ -1083,7 +1138,8 @@ static int op_open(gate *g, const struct fuse_in_header *h,
                   O_CLOEXEC);
     if (fd < 0)
         return OSERR;
-    if (flags & FMODE_EXEC) {
+    if ((flags & FMODE_EXEC) &&
+        !__atomic_load_n(&g->srv->exec_fallback, __ATOMIC_ACQUIRE)) {
         struct stat st;
         r = fstat(fd, &st) != 0 ? OSERR : need_exec(g, p, &st);
         if (r) {
@@ -1503,23 +1559,31 @@ static int xop_open(gate *g, const struct fuse_in_header *h,
     uint32_t flags;
     NEED(sizeof flags);
     memcpy(&flags, b, sizeof flags);
+    if (g->srv->no_fmode_exec)
+        flags &= ~(uint32_t)FMODE_EXEC;
     PATH(p, h->nodeid);
     if (h->nodeid == 1 || (flags & 3) != O_RDONLY || (flags & O_TRUNC))
         return EACCES;
-    double now = now_wall();
-    if (flags & FMODE_EXEC) {
-        int r = need(g, K_EXEC, p, 0);
+    if (__atomic_load_n(&g->srv->exec_fallback, __ATOMIC_ACQUIRE)) {
+        int r = need_read(g, p);
         if (r)
             return r;
-        pthread_mutex_lock(&g->lock);
-        grant_put(g, h->pid, h->nodeid, now);
-        pthread_mutex_unlock(&g->lock);
     } else {
-        pthread_mutex_lock(&g->lock);
-        int ok = grant_take(g, h->pid, h->nodeid, now);
-        pthread_mutex_unlock(&g->lock);
-        if (!ok)
-            return EACCES;
+        double now = now_wall();
+        if (flags & FMODE_EXEC) {
+            int r = need(g, K_EXEC, p, 0);
+            if (r)
+                return r;
+            pthread_mutex_lock(&g->lock);
+            grant_put(g, h->pid, h->nodeid, now);
+            pthread_mutex_unlock(&g->lock);
+        } else {
+            pthread_mutex_lock(&g->lock);
+            int ok = grant_take(g, h->pid, h->nodeid, now);
+            pthread_mutex_unlock(&g->lock);
+            if (!ok)
+                return EACCES;
+        }
     }
     int fd = open(p, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
@@ -2177,6 +2241,8 @@ static void *serve_main(void *arg)
         gate_init(g, s, fds[i], i < nf ? s->o->fuse.v[i] : "/");
         g->spare = spare[i];
         g->nspare = nspare[i];
+        if (i == 0 && s->o->exec_probe)
+            g->probe_name = s->o->exec_probe;
         if (i >= nf) {
             g->exec = 1;
             g->xfiles = &s->o->exec_files;
@@ -2879,6 +2945,60 @@ static void build_view(view *o, int sock)
     }
     if (chdir(cwd) != 0)
         vfail(a0, cwd);
+    if (o->exec_probe && o->fuse.n) {
+        char *p = xasprintf("%s/%s", o->fuse.v[0], o->exec_probe);
+        char *pa[2] = {p, NULL};
+        char *pe[1] = {NULL};
+        if (execve(p, pa, pe) != 0) {
+            /* always EACCES from the FUSE server */
+        }
+        free(p);
+    }
+}
+
+static char *make_probe_name(void)
+{
+    unsigned char b[8];
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    ssize_t r = fd >= 0 ? read(fd, b, sizeof b) : -1;
+    if (fd >= 0)
+        close(fd);
+    if (r != (ssize_t)sizeof b) {
+        uint64_t v = (uint64_t)getpid() ^ (uint64_t)(now_mono() * 1e9);
+        memcpy(b, &v, sizeof b);
+    }
+    return xasprintf(".fusebox-exec-probe-%02x%02x%02x%02x%02x%02x%02x%02x",
+                     b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+}
+
+typedef struct ready_arg {
+    bw_launch *bw;
+    server *s;
+    fbx_opts *opts;
+    view *o;
+} ready_arg;
+
+static void on_ready(void *arg)
+{
+    ready_arg *ra = arg;
+    if (ra->bw)
+        bw_release(ra->bw);
+    __atomic_store_n(&ra->s->probe_active, 0, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&ra->s->fmode_exec, __ATOMIC_ACQUIRE)) {
+        if (ra->opts->trap_exec &&
+            (strcmp(ra->opts->mode, "emulate") == 0 ||
+             strcmp(ra->opts->mode, "check") == 0)) {
+            __atomic_store_n(&ra->s->exec_fallback, 1, __ATOMIC_RELEASE);
+            sv_free(&SUP.fuse_exec);
+            sv_free(&SUP.exec_files);
+            fbx_warn("R1: kernel did not pass FMODE_EXEC to FUSE; "
+                     "falling back to seccomp for exec checks");
+        } else if (ra->o->exec_files.n) {
+            fbx_warn("R1: kernel did not pass FMODE_EXEC to FUSE; "
+                     "execute-only programs cannot run without "
+                     "seccomp exec trapping");
+        }
+    }
 }
 
 typedef struct prep_arg { view *o; int src, fb; mode_t old; } prep_arg;
@@ -2944,6 +3064,7 @@ int fuse_run(fbx_opts *opts, broker *b)
     o->fresh_since = opts->fresh_since;
     o->trap_exec = opts->trap_exec;
     policy_exec_only(b->pol, &o->exec_files);
+    o->exec_probe = make_probe_name();
     for (size_t i = 0; i < o->fuse.n; i++)
         sv_push(&opts->fuse_exec_dirs, o->fuse.v[i]);
     for (size_t i = 0; i < o->exec_files.n; i++)
@@ -2968,7 +3089,7 @@ int fuse_run(fbx_opts *opts, broker *b)
         for (int i = 0; i < o->nssh; i++)
             sv_push(&ssh, o->ssh[i].dst);
         bw = bw_new(opts->cmd, old, &o->fuse, &o->natives, o->private_pts,
-                    &ssh, &o->exec_files);
+                    &ssh, &o->exec_files, o->exec_probe);
         gfds = xcalloc(ng, sizeof *gfds);
         char err[1024];
         if (bw_mount_gates(bw, gfds, err, sizeof err) != 0) {
@@ -3001,6 +3122,9 @@ int fuse_run(fbx_opts *opts, broker *b)
     s->b = b;
     s->bw = bw;
     s->nthreads = o->fuse_threads;
+    const char *nfe = getenv("LVSB_NO_FMODE_EXEC");
+    s->no_fmode_exec = nfe && *nfe;
+    s->probe_active = 1;
     pthread_mutex_init(&s->plock, NULL);
     s->ans_r = ap[0];
     s->ans_w = ap[1];
@@ -3024,15 +3148,18 @@ int fuse_run(fbx_opts *opts, broker *b)
     }
     double t0;
     pid_t pid;
+    ready_arg ra = {bw, s, opts, o};
     if (bw) {
-        pid = sc_start(opts, b, NULL, NULL, 0, &t0, bw_spawn, bw_release, bw);
+        pid = sc_start(opts, b, NULL, NULL, 0, &t0, bw_spawn, bw,
+                       on_ready, &ra);
     } else {
         prep_arg pa;
         pa.o = o;
         pa.src = sv[0];
         pa.fb = sv[1];
         pa.old = old;
-        pid = sc_start(opts, b, prep, &pa, 0, &t0, NULL, NULL, NULL);
+        pid = sc_start(opts, b, prep, &pa, 0, &t0, NULL, NULL,
+                       on_ready, &ra);
         close(sv[1]);
     }
     int code;

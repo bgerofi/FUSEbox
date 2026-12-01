@@ -176,8 +176,8 @@ extern const char *const SC_PROC_SELF0[];
 /* sc_run.c */
 pid_t sc_start(fbx_opts *o, broker *b, void (*prep)(void *), void *arg,
                int trap_files, double *t0,
-               pid_t (*launch)(void *, int, const sc_prog *),
-               void (*ready)(void *), void *larg);
+               pid_t (*launch)(void *, int, const sc_prog *), void *larg,
+               void (*ready)(void *), void *rarg);
 int sc_addfd_send(int lfd);
 int sc_own_ttys(dev_t *out, int max);
 int sc_finish(fbx_opts *o, pid_t pid, double t0, const char *rung);

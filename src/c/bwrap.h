@@ -11,10 +11,11 @@ typedef struct bw_launch bw_launch;
 /* One R1 run through bwrap.  fuse: the gated directories in the order of
  * the fds bw_mount_gates returns; natives: scratch dirs bound as they
  * are; ssh: config files to shadow with a read-only copy; exec_files:
- * programs bound execute-only from one more gate, mounted last. */
+ * programs bound execute-only from one more gate, mounted last;
+ * exec_probe: sentinel filename on fuse[0] tested before the filter. */
 bw_launch *bw_new(char **cmd, mode_t umask, const strvec *fuse,
                   const strvec *natives, int private_pts, const strvec *ssh,
-                  const strvec *exec_files);
+                  const strvec *exec_files, const char *exec_probe);
 /* One gate per gated directory, and one for exec_files when there are
  * any, mounted on the host by fusermount3; fills fds (as many as there
  * are gates, the execute-only one last) or returns -1 with err set. */

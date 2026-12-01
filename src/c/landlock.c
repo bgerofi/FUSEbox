@@ -442,7 +442,8 @@ int landlock_run(fbx_opts *o, broker *b)
     }
     ARGV0 = o->cmd[0];
     double t0;
-    pid_t pid = sc_start(o, b, ll_restrict, &rs, 1, &t0, NULL, NULL, NULL);
+    pid_t pid = sc_start(o, b, ll_restrict, &rs, 1, &t0, NULL, NULL,
+                         NULL, NULL);
     close(rs.fd);
     if (pid < 0) {
         fbx_warn("sandbox setup failed; nothing ran");
