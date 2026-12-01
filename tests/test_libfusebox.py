@@ -1026,6 +1026,113 @@ def test_deny_and_ask_exec_serve_programs_execute_only():
     print("deny and ask exec serve programs execute-only: OK")
 
 
+def test_exec_probe_falls_back_to_seccomp_when_fmode_exec_absent():
+    """Startup probes FUSE gate 0 with a failing execve to verify
+    FMODE_EXEC arrives.  When it does not (simulated via
+    LVSB_NO_FMODE_EXEC=1), R1 warns and falls back to seccomp for both
+    gated-tree fresh execs and --deny-exec/--ask-exec (switching ExecGate
+    to read-only pass-through so allowed runs still work), under both
+    userns and bwrap launchers."""
+    from libfusebox import caps as fb_caps
+    _need("fuse")
+    launchers = []
+    if PROBE.get("userns_fuse") == "ok":
+        launchers.append("0")
+    if PROBE.get("bwrap") == "ok" or (
+            os.path.exists("/usr/bin/bwrap") and fb_caps.bwrap() == "ok"):
+        launchers.append("1")
+    assert launchers
+    tru = os.path.realpath(shutil.which("true"))
+    with _HomeArea() as a:
+        script = a.p("hello.sh")
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\necho script-ok\n")
+        os.chmod(script, 0o755)
+        for bw in launchers:
+            # 1. Normal kernel: probe succeeds, no fallback warning.
+            env_ok = dict(os.environ, LVSB_BWRAP=bw)
+            env_ok.pop("LVSB_NO_FMODE_EXEC", None)
+            res = libfusebox.run(
+                ["sh", "-c", "%s; echo run=$?; cat %s >/dev/null; echo cat=$?"
+                 % (tru, tru)],
+                rung="fuse", deny_exec=[tru], ask="deny",
+                capture_output=True, text=True, env=env_ok)
+            assert "run=126" in res.stdout and "cat=1" in res.stdout, (bw, res)
+            assert "falling back to seccomp" not in res.stderr, (bw, res)
+
+            # 2. Simulated missing FMODE_EXEC: warns and falls back to seccomp.
+            env_fb = dict(env_ok, LVSB_NO_FMODE_EXEC="1")
+
+            # 2a. --deny-exec denied by seccomp.
+            res = libfusebox.run(
+                ["sh", "-c", "%s; echo run=$?" % tru],
+                rung="fuse", deny_exec=[tru], ask="deny",
+                capture_output=True, text=True, env=env_fb)
+            assert "run=126" in res.stdout, (bw, res)
+            assert "falling back to seccomp" in res.stderr, (bw, res)
+
+            # 2b. --ask-exec denied then allowed (asked once, runs cleanly).
+            asked = []
+            res = libfusebox.run(
+                ["sh", "-c", "%s; echo run=$?" % tru],
+                rung="fuse", ask_exec=[tru],
+                on_ask=lambda req: asked.append((req.kind, req.path))
+                or Decision.deny(),
+                capture_output=True, text=True, env=env_fb)
+            assert "run=126" in res.stdout, (bw, res)
+            assert ("exec", tru) in asked, (bw, asked)
+            assert "falling back to seccomp" in res.stderr, (bw, res)
+
+            asked = []
+            res = libfusebox.run(
+                ["sh", "-c", "%s && echo ran" % tru],
+                rung="fuse", ask_exec=[tru],
+                on_ask=lambda req: asked.append((req.kind, req.path))
+                or Decision.allow_once(),
+                capture_output=True, text=True, env=env_fb)
+            assert res.stdout.strip() == "ran", (bw, res)
+            assert asked.count(("exec", tru)) == 1, (bw, asked)
+
+            # 2c. --ask-exec on a #! script runs when allowed.
+            asked = []
+            res = libfusebox.run(
+                [script],
+                rung="fuse", ask_exec=[script],
+                on_ask=lambda req: asked.append((req.kind, req.path))
+                or Decision.allow_once(),
+                capture_output=True, text=True, env=env_fb)
+            assert res.returncode == 0 and res.stdout.strip() == "script-ok", (
+                bw, res)
+            assert ("exec", script) in asked, (bw, asked)
+
+            # 2d. Fresh file in gated tree asks via seccomp (denied & allowed).
+            fresh = a.p("fresh-" + bw)
+            asked = []
+            res = libfusebox.run(
+                ["sh", "-c", "cp %s %s && %s; echo run=$?"
+                 % (tru, fresh, fresh)],
+                rung="fuse", write=[os.path.dirname(fresh)],
+                on_ask=lambda req: asked.append((req.kind, req.path))
+                or Decision.deny(),
+                capture_output=True, text=True, env=env_fb)
+            assert "run=126" in res.stdout, (bw, res)
+            assert ("exec", fresh) in asked, (bw, asked)
+
+            fresh2 = a.p("fresh-ok-" + bw)
+            asked = []
+            res = libfusebox.run(
+                ["sh", "-c", "cp %s %s && %s && echo fresh-ran"
+                 % (tru, fresh2, fresh2)],
+                rung="fuse", write=[os.path.dirname(fresh2)],
+                on_ask=lambda req: asked.append((req.kind, req.path))
+                or Decision.allow_once(),
+                capture_output=True, text=True, env=env_fb)
+            assert res.returncode == 0 and res.stdout.strip() == "fresh-ran", (
+                bw, res)
+            assert asked.count(("exec", fresh2)) == 1, (bw, asked)
+    print("exec probe falls back to seccomp when FMODE_EXEC absent: OK")
+
+
 def main():
     test_every_module_is_ascii_python36_and_stdlib_only()
     test_config_loads_validates_and_rejects_broken_files()
@@ -1044,6 +1151,7 @@ def main():
         test_r1_shadows_system_ssh_configs_read_only_as_user,
         test_extra_secrets_and_protect_write_options,
         test_deny_and_ask_exec_serve_programs_execute_only,
+        test_exec_probe_falls_back_to_seccomp_when_fmode_exec_absent,
     ):
         try:
             t()

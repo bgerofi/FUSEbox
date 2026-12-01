@@ -128,7 +128,10 @@ A file written during the run asks before it runs. In the gated trees the
 FUSE server decides this on the same exec open, by the inode it wrote or a
 ctime after the start, which no process can set back. Elsewhere (the native
 scratch dirs such as `/tmp`) the seccomp exec trap checks the path before
-the kernel resolves it again, which a racing symlink swap can defeat.
+the kernel resolves it again, which a racing symlink swap can defeat. At
+startup the `fuse` rung probes its first gate with a failing `execve` to
+verify `FMODE_EXEC` arrives; if a kernel ever stops passing it, FUSEbox
+warns and falls back to the seccomp exec trap.
 
 Limits: a file written before the run counts as old; an interpreter run
 directly (`sh x.sh`, `python3 x.py`, `ld.so ./x`) reads new code without an

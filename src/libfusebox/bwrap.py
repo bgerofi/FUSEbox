@@ -368,9 +368,11 @@ class Launch(object):
         # Gates other runs mount later would propagate in (/ is a slave);
         # their servers refuse us, but they need not show either.
         a += ["--tmpfs", self.base, "--remount-ro", self.base]
+        probe = (os.fsdecode(o.fuse[0] + b"/" + o.exec_probe)
+                 if getattr(o, "exec_probe", None) and o.fuse else "-")
         a += ["--remount-ro", "/dev", "--chdir", os.getcwd(), "--",
               sys.executable, "-I", "-S", "-B", "-c", stub_source(),
-              str(sock_fd), code, "--"]
+              str(sock_fd), code, probe, "--"]
         return a + self.cmd
 
     def spawn(self, sock, insns):

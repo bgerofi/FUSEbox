@@ -100,6 +100,7 @@ FOPEN_KEEP_CACHE = 2
 #: __FMODE_EXEC in an OPEN's flags: the kernel opening a file to run it.
 #: open(2) strips it from the flags a process passes, so none can fake it.
 FMODE_EXEC = 0o40
+PROBE_NID = 1 << 62
 DT_DIR, DT_REG, DT_LNK = 4, 8, 10
 MAX_WRITE, MAX_PAGES_N = 1 << 20, 256
 OPEN_STRIP = ~(os.O_CREAT | os.O_EXCL | os.O_NOCTTY | os.O_DIRECT)
@@ -293,6 +294,7 @@ class Gate(object):
         self.bykey = {key: 1}
         self.next_nid = 2
         self.files, self.dirs, self.next_fh = {}, {}, 1
+        self.probe_name = None
         self.buf = bytearray(MAX_WRITE + 8192)
         self.mv = memoryview(self.buf)
         ttl = srv.o.ttl
@@ -467,8 +469,17 @@ class Gate(object):
     def op_destroy(self, h, b):
         self.reply(h[2])
 
+    def probe_attr(self):
+        return ATTR.pack(PROBE_NID, 0, 0, 0, 0, 0, 0, 0, 0,
+                         stat.S_IFREG | 0o555, 1, os.getuid(), os.getgid(),
+                         0, 4096, 0)
+
     def op_lookup(self, h, b):
-        p = self.path(h[3]) + b"/" + bytes(b[:len(b) - 1])
+        name = bytes(b[:len(b) - 1])
+        if h[3] == 1 and self.probe_name is not None and name == self.probe_name:
+            return self.reply(h[2], ENTRY.pack(PROBE_NID, 0, 0, 1, 0, 0) +
+                              self.probe_attr())
+        p = self.path(h[3]) + b"/" + name
         try:
             st = os.lstat(p)
         except FileNotFoundError:
@@ -485,6 +496,8 @@ class Gate(object):
             self.forget(nid, k)
 
     def op_getattr(self, h, b):
+        if h[3] == PROBE_NID:
+            return self.reply(h[2], ATTR_OUT.pack(0, 0, 0) + self.probe_attr())
         fl, _, fh = GETATTR_IN.unpack_from(b, 0)
         f = self.files.get(fh) if fl & 1 else None
         st = os.fstat(f[0]) if f else os.lstat(self.path(h[3]))
@@ -534,6 +547,10 @@ class Gate(object):
         self.reply(h[2], os.readlink(self.path(h[3])))
 
     def op_access(self, h, b):
+        if h[3] == PROBE_NID:
+            if II.unpack_from(b, 0)[0] & os.W_OK:
+                raise OSError(errno.EACCES, "access")
+            return self.reply(h[2])
         if not os.access(self.path(h[3]), II.unpack_from(b, 0)[0] & 7):
             raise OSError(errno.EACCES, "access")
         self.reply(h[2])
@@ -618,6 +635,11 @@ class Gate(object):
 
     def op_open(self, h, b):
         flags = II.unpack_from(b, 0)[0]
+        if self.srv.no_fmode_exec:
+            flags &= ~FMODE_EXEC
+        if h[3] == PROBE_NID:
+            self.srv.record_exec_probe(bool(flags & FMODE_EXEC))
+            raise OSError(errno.EACCES, "probe")
         p = self.path(h[3])
         pol = self.srv.policy
         wr = (flags & 3) != os.O_RDONLY or flags & os.O_TRUNC
@@ -627,8 +649,9 @@ class Gate(object):
             pol.need_read(p)
         fd = os.open(p, (flags & OPEN_STRIP) | os.O_CLOEXEC)
         try:
-            st = os.fstat(fd) if wr or flags & FMODE_EXEC else None
-            if flags & FMODE_EXEC:
+            ex = bool(flags & FMODE_EXEC) and not self.srv.exec_fallback
+            st = os.fstat(fd) if wr or ex else None
+            if ex:
                 pol.need_exec(p, st)
         except BaseException:
             os.close(fd)
@@ -757,20 +780,25 @@ class ExecGate(Gate):
 
     def op_open(self, h, b):
         flags = II.unpack_from(b, 0)[0]
+        if self.srv.no_fmode_exec:
+            flags &= ~FMODE_EXEC
         p = self.path(h[3])
         if h[3] == 1 or (flags & 3) != os.O_RDONLY or flags & os.O_TRUNC:
             raise OSError(errno.EACCES, "execute-only")
-        pid, now = h[6], time.time()
-        if flags & FMODE_EXEC:
-            self.srv.policy.need("exec", p)
-            if len(self.grants) > 1024:
-                self.grants = dict((k, g) for k, g in self.grants.items()
-                                   if g[1] > now)
-            self.grants[pid] = (h[3], now + self.GRANT_S)
+        if self.srv.exec_fallback:
+            self.srv.policy.need_read(p)
         else:
-            g = self.grants.pop(pid, None)
-            if g is None or g[0] != h[3] or g[1] < now:
-                raise OSError(errno.EACCES, "execute-only")
+            pid, now = h[6], time.time()
+            if flags & FMODE_EXEC:
+                self.srv.policy.need("exec", p)
+                if len(self.grants) > 1024:
+                    self.grants = dict((k, g) for k, g in self.grants.items()
+                                       if g[1] > now)
+                self.grants[pid] = (h[3], now + self.GRANT_S)
+            else:
+                g = self.grants.pop(pid, None)
+                if g is None or g[0] != h[3] or g[1] < now:
+                    raise OSError(errno.EACCES, "execute-only")
         fd = os.open(p, os.O_RDONLY | os.O_CLOEXEC)
         self.reply(h[2], OPEN_OUT.pack(self.add_file(fd, False),
                                        FOPEN_KEEP_CACHE, 0))
@@ -809,10 +837,23 @@ class Server(object):
         self.intr = []
         self.ans_r, self.ans_w = os.pipe()
         self.status = self.t_end = self.t_ready = None
+        self.fmode_exec = None
+        self.exec_fallback = False
+        self.no_fmode_exec = bool(os.environ.get("LVSB_NO_FMODE_EXEC"))
         self.gates = [Gate(self, fd, root) for fd, root in zip(fds, o.fuse)]
+        if self.gates and getattr(o, "exec_probe", None):
+            self.gates[0].probe_name = o.exec_probe
         files = getattr(o, "exec_files", None)
         if files and len(fds) > len(o.fuse):
             self.gates.append(ExecGate(self, fds[len(o.fuse)], files))
+
+    def record_exec_probe(self, has_flag):
+        self.fmode_exec = has_flag
+        self.end_probe()
+
+    def end_probe(self):
+        if self.gates:
+            self.gates[0].probe_name = None
 
     def wrote(self, st):
         """Exec provenance: the gate saw this inode written."""
@@ -1229,6 +1270,12 @@ def build_view(o, sock):
     if getattr(o, "private_pts", False):
         private_pts()
     os.chdir(cwd)               # the old cwd still points below the covers
+    if getattr(o, "exec_probe", None) and o.fuse:
+        p = o.fuse[0] + b"/" + o.exec_probe
+        try:
+            os.execve(p, [p], {})
+        except OSError:
+            pass
 
 
 # -- run ----------------------------------------------------------------------
@@ -1455,7 +1502,7 @@ class View(object):
     them (the standalone commands get the same names from parse_run)."""
     ro, ttl, wb, stats, label, none = True, 1.0, False, None, None, False
     answer, ask_delay, say_rules = "no", 0.0, []
-    exec_files, fresh_since, trap_exec = (), None, True
+    exec_files, fresh_since, trap_exec, exec_probe = (), None, True, None
 
 
 def r1_view(opts):
@@ -1613,6 +1660,7 @@ def run(opts, broker):
     o.fresh_since = opts.fresh_since
     o.trap_exec = getattr(opts, "trap_exec", True)
     o.exec_files = broker.policy.exec_only()
+    o.exec_probe = b".fusebox-exec-probe-" + os.urandom(8).hex().encode()
     opts.fuse_exec_dirs = list(o.fuse)
     opts.exec_files = set(o.exec_files)
     if o.exec_files and not o.quiet:
@@ -1642,12 +1690,32 @@ def run(opts, broker):
         src.close()
         build_view(o, fb)
 
+    def on_ready():
+        if bw is not None:
+            bw.release()
+        s = box[0] if box else None
+        if s is not None:
+            s.end_probe()
+        if not (s is not None and s.fmode_exec):
+            if opts.trap_exec and opts.mode in ("emulate", "check"):
+                if s is not None:
+                    s.exec_fallback = True
+                sb_seccomp.SUP.fuse_exec = []
+                sb_seccomp.SUP.exec_files = frozenset()
+                sb_core.warn("R1: kernel did not pass FMODE_EXEC to FUSE; "
+                             "falling back to seccomp for exec checks")
+            elif o.exec_files:
+                sb_core.warn("R1: kernel did not pass FMODE_EXEC to FUSE; "
+                             "execute-only programs cannot run without "
+                             "seccomp exec trapping")
+
     try:
         if bw is not None:
             pid, t0 = sb_seccomp.start(opts, broker, trap_files=False,
-                                       launch=bw.spawn, ready=bw.release)
+                                       launch=bw.spawn, ready=on_ready)
         else:
-            pid, t0 = sb_seccomp.start(opts, broker, prep, trap_files=False)
+            pid, t0 = sb_seccomp.start(opts, broker, prep, trap_files=False,
+                                       ready=on_ready)
             fb.close()
         if pid is None:
             sb_core.warn("sandbox setup failed; nothing ran")
