@@ -97,6 +97,9 @@ FATTR_MODE, FATTR_UID, FATTR_GID, FATTR_SIZE = 1, 2, 4, 8
 FATTR_ATIME, FATTR_MTIME, FATTR_FH = 16, 32, 64
 FATTR_ATIME_NOW, FATTR_MTIME_NOW = 128, 256
 FOPEN_KEEP_CACHE = 2
+#: __FMODE_EXEC in an OPEN's flags: the kernel opening a file to run it.
+#: open(2) strips it from the flags a process passes, so none can fake it.
+FMODE_EXEC = 0o40
 DT_DIR, DT_REG, DT_LNK = 4, 8, 10
 MAX_WRITE, MAX_PAGES_N = 1 << 20, 256
 OPEN_STRIP = ~(os.O_CREAT | os.O_EXCL | os.O_NOCTTY | os.O_DIRECT)
@@ -206,21 +209,33 @@ class Gatekeeper(object):
         if self.ask_read:
             self.need("read", p)
 
-    def need(self, kind, p):
+    def need_exec(self, p, st):
+        """The kernel opens p to run it: decided on the very file it will
+        run, so no symlink swap or other path trick gets past it.  A file
+        written in this session asks: by inode when a gate wrote it, else
+        by ctime, which cannot be set back."""
+        srv, o = self.srv, self.srv.o
+        since = getattr(o, "fresh_since", None)
+        fresh = getattr(o, "trap_exec", True) and (
+            (st.st_dev, st.st_ino) in srv.inos
+            or (since is not None and st.st_ctime >= since))
+        self.need("exec", p, fresh)
+
+    def need(self, kind, p, fresh=False):
         srv = self.srv
         key = (kind, p)
         if key in srv.cur:
             return
         if key in srv.pending:
             raise Park(key)
-        d = self.broker.policy.decide(kind, p)
+        d = self.broker.policy.decide(kind, p, fresh)
         if d == sb_core.ALLOW:
             return
         info = None
         if d != sb_core.DENY and srv.hdr is not None:
             info = sb_core.proc_info(srv.hdr[6])
             info["op"] = OPNAMES.get(srv.hdr[1], str(srv.hdr[1]))
-        r = self.broker.request(kind, p, info,
+        r = self.broker.request(kind, p, info, fresh=fresh,
                                 cb=lambda ok: srv.answered(key, ok))
         if r is True:
             return
@@ -611,8 +626,15 @@ class Gate(object):
         else:
             pol.need_read(p)
         fd = os.open(p, (flags & OPEN_STRIP) | os.O_CLOEXEC)
+        try:
+            st = os.fstat(fd) if wr or flags & FMODE_EXEC else None
+            if flags & FMODE_EXEC:
+                pol.need_exec(p, st)
+        except BaseException:
+            os.close(fd)
+            raise
         if wr:
-            self.srv.wrote(os.fstat(fd))
+            self.srv.wrote(st)
         self.reply(h[2], OPEN_OUT.pack(self.add_file(fd, wr),
                                        FOPEN_KEEP_CACHE, 0))
 
@@ -707,6 +729,52 @@ class Gate(object):
         self.srv.interrupt(self, Q1.unpack_from(b, 0)[0])
 
 
+class ExecGate(Gate):
+    """The programs a rule keeps from running unasked (Policy.exec_only),
+    served execute-only and bind-mounted over their own paths.  The
+    kernel's open to run one carries FMODE_EXEC and is decided here, on
+    the very file; any other open is refused, so the program can neither
+    be copied out nor run by a loader that reads it (ld.so /usr/bin/ssh).
+    A process allowed to run one may open it once more within GRANT_S:
+    an interpreter reading the script it was started for."""
+
+    OPS = ("INIT", "DESTROY", "LOOKUP", "FORGET", "BATCH_FORGET",
+           "GETATTR", "OPEN", "READ", "RELEASE", "FLUSH", "INTERRUPT")
+    GRANT_S = 5.0
+
+    def __init__(self, srv, fd, files):
+        super(ExecGate, self).__init__(srv, fd, b"/")
+        self.byname = dict((b"%d" % i, p) for i, p in enumerate(files))
+        keep = set(OP[n] for n in self.OPS if n in OP)
+        self.ops = dict((k, v) for k, v in self.ops.items() if k in keep)
+        self.grants = {}
+
+    def op_lookup(self, h, b):
+        p = self.byname.get(bytes(b[:len(b) - 1])) if h[3] == 1 else None
+        if p is None:
+            return self.err(h[2], errno.ENOENT)
+        self.reply(h[2], self.entry(p, os.stat(p)))
+
+    def op_open(self, h, b):
+        flags = II.unpack_from(b, 0)[0]
+        p = self.path(h[3])
+        if h[3] == 1 or (flags & 3) != os.O_RDONLY or flags & os.O_TRUNC:
+            raise OSError(errno.EACCES, "execute-only")
+        pid, now = h[6], time.time()
+        if flags & FMODE_EXEC:
+            self.srv.policy.need("exec", p)
+            if len(self.grants) > 1024:
+                self.grants = dict((k, g) for k, g in self.grants.items()
+                                   if g[1] > now)
+            self.grants[pid] = (h[3], now + self.GRANT_S)
+        else:
+            g = self.grants.pop(pid, None)
+            if g is None or g[0] != h[3] or g[1] < now:
+                raise OSError(errno.EACCES, "execute-only")
+        fd = os.open(p, os.O_RDONLY | os.O_CLOEXEC)
+        self.reply(h[2], OPEN_OUT.pack(self.add_file(fd, False),
+                                       FOPEN_KEEP_CACHE, 0))
+
 class Server(object):
     """Serves every gate from one thread; a parked call costs nothing until
     its answer arrives through a pipe from the (simulated) user thread."""
@@ -742,6 +810,9 @@ class Server(object):
         self.ans_r, self.ans_w = os.pipe()
         self.status = self.t_end = self.t_ready = None
         self.gates = [Gate(self, fd, root) for fd, root in zip(fds, o.fuse)]
+        files = getattr(o, "exec_files", None)
+        if files and len(fds) > len(o.fuse):
+            self.gates.append(ExecGate(self, fds[len(o.fuse)], files))
 
     def wrote(self, st):
         """Exec provenance: the gate saw this inode written."""
@@ -1084,6 +1155,34 @@ def private_pts():
     libc.mount(b"/dev/pts/ptmx", b"/dev/ptmx", None, L(MS_BIND), None)
 
 
+def exec_gate(o, sock, uid, gid):
+    """Mount the execute-only programs' gate (ExecGate) on /tmp for a
+    moment, hand its fd to the server, and take a detached bind of each
+    program from it, for build_view to move over the program's own path
+    once nothing else is mounted on top."""
+    scratch = b"/tmp"
+    fd = os.open("/dev/fuse", os.O_RDWR | os.O_CLOEXEC)
+    opts = ("fd=%d,rootmode=40000,user_id=%d,group_id=%d,allow_other" %
+            (fd, uid, gid))
+    chk(libc.mount(b"fusebox-exec", scratch, b"fuse",
+                   L(MS_RDONLY | MS_NOSUID | MS_NODEV), opts.encode()),
+        "mount the execute-only gate")
+    sock.sendmsg([b"F"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                           struct.pack("i", fd))])
+    os.close(fd)
+    out = []
+    try:
+        for i, dst in enumerate(o.exec_files):
+            c = chk(libc.syscall(L(NR_OPEN_TREE), L(AT_FDCWD),
+                                 scratch + b"/%d" % i,
+                                 L(OPEN_TREE_CLONE | os.O_CLOEXEC)),
+                    "open_tree " + show(dst))
+            out.append((c, dst))
+    finally:
+        libc.umount2(scratch, MNT_DETACH)
+    return out
+
+
 def build_view(o, sock):
     uid, gid = os.getuid(), os.getgid()
     cwd = os.getcwd()
@@ -1114,10 +1213,18 @@ def build_view(o, sock):
         sock.sendmsg([b"F"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
                                struct.pack("i", fd))])
         os.close(fd)
+    xclones = []
+    if getattr(o, "exec_files", None):
+        xclones = exec_gate(o, sock, uid, gid)
     for fd, dst in clones:      # resolving dst may go through a gate
         chk(libc.syscall(L(NR_MOVE_MOUNT), L(fd), b"", L(AT_FDCWD), dst,
                          L(MOVE_MOUNT_F_EMPTY_PATH)),
             "move_mount " + show(dst))
+        os.close(fd)
+    for fd, dst in xclones:     # last: nothing may cover them
+        chk(libc.syscall(L(NR_MOVE_MOUNT), L(fd), b"", L(AT_FDCWD), dst,
+                         L(MOVE_MOUNT_F_EMPTY_PATH)),
+            "execute-only " + show(dst))
         os.close(fd)
     if getattr(o, "private_pts", False):
         private_pts()
@@ -1348,6 +1455,7 @@ class View(object):
     them (the standalone commands get the same names from parse_run)."""
     ro, ttl, wb, stats, label, none = True, 1.0, False, None, None, False
     answer, ask_delay, say_rules = "no", 0.0, []
+    exec_files, fresh_since, trap_exec = (), None, True
 
 
 def r1_view(opts):
@@ -1441,12 +1549,13 @@ def _serve(o, src, broker, inos, sig_r, box, ns=None):
     as mounted on the host (a list), then serve them.  It must run before
     the view is finished: the child's chdir and native moves, and bwrap's
     binds, resolve through the gates.  ns: Server.mntns."""
+    want = len(o.fuse) + (1 if getattr(o, "exec_files", None) else 0)
     if isinstance(src, list):
         fds = src
     else:
         fds = []
         try:
-            while len(fds) < len(o.fuse):
+            while len(fds) < want:
                 msg, anc, _, _ = src.recvmsg(1, socket.CMSG_LEN(4))
                 if not msg:
                     break
@@ -1456,7 +1565,7 @@ def _serve(o, src, broker, inos, sig_r, box, ns=None):
         except OSError:
             pass
         src.close()
-    if len(fds) != len(o.fuse):
+    if len(fds) != want:
         for fd in fds:
             os.close(fd)
         return
@@ -1501,6 +1610,13 @@ def run(opts, broker):
     opts.fuse_inos = inos
     if getattr(opts, "fresh_since", None) is None:
         opts.fresh_since = time.time()
+    o.fresh_since = opts.fresh_since
+    o.trap_exec = getattr(opts, "trap_exec", True)
+    o.exec_files = broker.policy.exec_only()
+    opts.fuse_exec_dirs = list(o.fuse)
+    opts.exec_files = set(o.exec_files)
+    if o.exec_files and not o.quiet:
+        log("execute-only: %s" % ", ".join(show(p) for p in o.exec_files))
     old = os.umask(0)           # the caller's umask is already applied
     bw = None
     if launcher == "bwrap":

@@ -111,6 +111,31 @@ mount the gates and `/usr/bin/bwrap` to assemble the read-only mount
 namespace, keeping the exact same supervisor, policy, and real-time approval
 flow.
 
+## Running programs
+
+`--deny-exec PROGRAM` refuses to run a program and `--ask-exec PROGRAM` asks
+first; an `exec` rule on one file in `--config` does the same. With the
+`fuse` rung the program is served execute-only through FUSE over its own
+path. The kernel's own open to run it carries `FMODE_EXEC` and is decided
+there, on the very file; any other open fails with `EACCES`. So the program
+can be neither copied nor run through the dynamic loader (`ld.so
+/usr/bin/ssh`), and no symlink swap gets past the check. A process allowed
+to run a script may open it once more, for its interpreter to read it. A
+loader (`ld-linux*.so*`) keeps its rule in the seccomp exec trap, as the
+kernel opens it the same way for every dynamic program.
+
+A file written during the run asks before it runs. In the gated trees the
+FUSE server decides this on the same exec open, by the inode it wrote or a
+ctime after the start, which no process can set back. Elsewhere (the native
+scratch dirs such as `/tmp`) the seccomp exec trap checks the path before
+the kernel resolves it again, which a racing symlink swap can defeat.
+
+Limits: a file written before the run counts as old; an interpreter run
+directly (`sh x.sh`, `python3 x.py`, `ld.so ./x`) reads new code without an
+exec; an existing hard link to a protected program under another name is
+not covered; with the `landlock` and `seccomp` rungs both checks are the
+seccomp trap's alone.
+
 ## Install
 
 ```sh
@@ -144,6 +169,8 @@ Common options and subcommands:
 - `--secret PATH` / `--protect-write PATH` - mark extra secret paths (relative
   to `~` or absolute, e.g. `.myagent`) that require approval and cannot be
   permanently granted, or paths that are always write-denied.
+- `--deny-exec PROGRAM` / `--ask-exec PROGRAM` - refuse to run a program, or
+  ask first (see [Running programs](#running-programs)).
 - `--ask {deny,allow,log,fd:N,unix:PATH}` - handle accesses not covered by
   static rules (for direct `exec` / non-interactive use).
 - `--timeout SECONDS` - auto-deny unanswered prompts after N seconds (default
@@ -159,8 +186,8 @@ Common options and subcommands:
 
 Precedence: explicit CLI flags override `--config` presets, which override
 built-in defaults. List options (`--write`, `--protect-read`, `--read-ok`,
-`--connect`, `--gate`, `--protect-write`, `--secret`) combine config entries
-followed by CLI entries.
+`--connect`, `--gate`, `--protect-write`, `--secret`, `--deny-exec`,
+`--ask-exec`) combine config entries followed by CLI entries.
 
 Interactive isolation in `fusebox-cli`:
 

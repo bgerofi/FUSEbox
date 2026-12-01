@@ -322,8 +322,9 @@ class Launch(object):
         self.base, self.lockfd = gate_base(), None
 
     def mount_gates(self):
-        """One gate per gated directory, mounted on the host; returns the
-        fds that serve them, in o.fuse's order."""
+        """One gate per gated directory, mounted on the host, and one for
+        the execute-only programs (sb_fuse.ExecGate) when there are any;
+        returns the fds that serve them, in o.fuse's order, that one last."""
         if self.bwrap is None or self.fm is None:
             raise OSError(errno.ENOENT, "needs a root-owned %s and a setuid "
                           "fusermount3" % BWRAP)
@@ -335,7 +336,9 @@ class Launch(object):
             sweep(base, self.fm)
             self.top = os.path.join(base, str(os.getpid()))
             private_dir(self.top)
-            for i in range(len(self.o.fuse)):
+            n = len(self.o.fuse) + (1 if getattr(self.o, "exec_files", None)
+                                    else 0)
+            for i in range(n):
                 p = os.path.join(self.top, "g%d" % i)
                 private_dir(p)
                 fds.append(mount_gate(self.fm, p))
@@ -358,6 +361,10 @@ class Launch(object):
             a += ["--bind", src, d]
         for src, dst in o.natives:
             a += ["--bind", src, dst]
+        if getattr(o, "exec_files", None):      # last: nothing may cover them
+            x = self.mounts[len(o.fuse)]
+            for i, dst in enumerate(o.exec_files):
+                a += ["--ro-bind", os.path.join(x, str(i)), os.fsdecode(dst)]
         # Gates other runs mount later would propagate in (/ is a slave);
         # their servers refuse us, but they need not show either.
         a += ["--tmpfs", self.base, "--remount-ro", self.base]

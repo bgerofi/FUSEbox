@@ -29,6 +29,9 @@ import time
 ALLOW, DENY, ASK = "allow", "deny", "ask"
 DECISIONS = (ALLOW, DENY, ASK)
 KINDS = ("read", "write", "exec", "connect")
+#: ELF program interpreters by name (ld-linux-x86-64.so.2, ld64.so.2,
+#: ld-musl-x86_64.so.1, ld-2.31.so).
+LOADER = re.compile(br"ld(64)?([-.][^/]*)?\.so(\.[0-9]+)*$")
 DEFAULT_TIMEOUT = 30.0
 
 
@@ -122,7 +125,7 @@ class Policy(object):
                  write_default=ASK, exec_default=ALLOW, store=None,
                  handoff=True, secrets=True, read_ok=(), connect=(),
                  connect_default=DENY, protect_write=(), save_config=None,
-                 extra_secrets=()):
+                 extra_secrets=(), deny_exec=(), ask_exec=()):
         self.lock = threading.Lock()
         self.exact = {}
         self.tree = {}
@@ -161,6 +164,10 @@ class Policy(object):
             self.tree[("read", self.canon(p))] = ALLOW
         for p in write:
             self.tree[("write", self.canon(p))] = ALLOW
+        for p in ask_exec:
+            self.exact[("exec", self.canon(p))] = ASK
+        for p in deny_exec:
+            self.exact[("exec", self.canon(p))] = DENY
         # Servers outside the sandbox it may use: a socket, a directory of
         # them, or @NAME for an abstract one.
         for p in connect:
@@ -301,6 +308,17 @@ class Policy(object):
                 self.handoff.search(path):
             return ASK
         return self.default[kind] if r is None else r
+
+    def exec_only(self):
+        """The programs a rule keeps from running unasked (deny or ask on
+        one file): R1 serves each of them execute-only.  Not a loader: the
+        kernel opens it the same way to run every dynamic program, so its
+        rule stays with the exec trap."""
+        with self.lock:
+            paths = [p for (k, p), d in self.exact.items()
+                     if k == "exec" and d != ALLOW]
+        return sorted(p for p in paths if os.path.isfile(p)
+                      and not LOADER.match(os.path.basename(p)))
 
     def _tree_rule(self, kind, path):
         tree = self.tree
@@ -629,8 +647,15 @@ def make_broker(opts):
                  connect_default=getattr(opts, "sockets", None) or DENY,
                  protect_write=protect_write,
                  save_config=save_config,
-                 extra_secrets=getattr(opts, "secret", None) or ())
+                 extra_secrets=getattr(opts, "secret", None) or (),
+                 deny_exec=getattr(opts, "deny_exec", None) or (),
+                 ask_exec=getattr(opts, "ask_exec", None) or ())
     unused = 0
+    for p in (list(getattr(opts, "deny_exec", None) or [])
+              + list(getattr(opts, "ask_exec", None) or [])):
+        if os.path.isdir(p):
+            warn("--deny-exec/--ask-exec names programs; %s is a "
+                 "directory and is not covered" % p)
     if cfg_rules:
         unused += pol.load_rules(cfg_rules)
     rules = getattr(opts, "rules_b64", None)
@@ -707,6 +732,12 @@ def add_policy_args(ap):
     ap.add_argument("--read-ok", action="append", default=[],
                     help="directory readable without asking even inside "
                     "a secret one (e.g. a scratch or work dir)")
+    ap.add_argument("--deny-exec", action="append", default=[],
+                    help="program that may never run (e.g. /usr/bin/ssh); "
+                    "the fuse rung also keeps it from being read or copied")
+    ap.add_argument("--ask-exec", action="append", default=[],
+                    help="program that asks each time it is run; "
+                    "the fuse rung also keeps it from being read or copied")
     ap.add_argument("--policy", help="JSON rule file; session answers saved")
     ap.add_argument("--rules-b64", help="base64 JSON {\"rules\": [...]}: "
                     "rules for this run only")

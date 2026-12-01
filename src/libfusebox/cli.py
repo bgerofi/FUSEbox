@@ -656,6 +656,7 @@ def cmd_rules(argv, prog="fusebox-cli rules"):
     presets = []
     for key in ("rung", "sockets", "read_via", "timeout", "connect", "write",
                 "secret", "protect_read", "read_ok", "gate", "protect_write",
+                "deny_exec", "ask_exec",
                 "trap_read", "no_handoff", "no_guard", "no_trap_exec"):
         if key in data and data[key] is not None:
             presets.append("%s=%r" % (key, data[key]))

@@ -260,7 +260,8 @@ def flag_args(rung=None, ask=None, config=None, save_config=False,
               read_ok=(), gate=(), connect=(), sockets=None, ask_timeout=None,
               rules=None, rules_b64=None, guard=True, trap_read=False,
               read_via=None, trap_exec=True, handoff=True, mode=None,
-              verbose=False, log=None, stats=None, extra_args=()):
+              verbose=False, log=None, stats=None, extra_args=(),
+              deny_exec=(), ask_exec=()):
     """Translate Python keyword options into ``libfusebox exec`` CLI flags."""
     args = []
     if config:
@@ -287,6 +288,8 @@ def flag_args(rung=None, ask=None, config=None, save_config=False,
         ("--read-ok", read_ok),
         ("--gate", gate),
         ("--connect", connect),
+        ("--deny-exec", deny_exec),
+        ("--ask-exec", ask_exec),
     ):
         for item in seq:
             args += [flag, str(item)]

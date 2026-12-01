@@ -1100,6 +1100,8 @@ def h_exec(rq, *a):
     rq.argv = read_argv(rq, a[2] if at else a[1])
     if SUP.log_exec:
         SUP.execs.append(t)
+    if t in SUP.exec_files or any(t.startswith(d) for d in SUP.fuse_exec):
+        return rq.cont_valid()
     if not SUP.gate(rq, "exec", t, SUP.fresh(st)):
         return rq.fail(E.EACCES, "deny")
     return rq.cont_valid()
@@ -1860,6 +1862,12 @@ class Supervisor(object):
         if self.fuse_inos is None:
             self.fuse_inos = set()
         self.host_paths = bool(getattr(opts, "host_paths", False))
+        # R1: what FUSE serves, it decides to run on the kernel's own open
+        # of the file, which no path trick can race; asking here too would
+        # ask twice.
+        self.fuse_exec = [d.rstrip(b"/") + b"/" for d in
+                          getattr(opts, "fuse_exec_dirs", None) or ()]
+        self.exec_files = frozenset(getattr(opts, "exec_files", None) or ())
         # R2: which paths the command's Landlock domain may write itself.
         self.kernel_ok = getattr(opts, "kernel_ok", None)
         self.since = getattr(opts, "fresh_since", None)

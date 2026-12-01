@@ -80,7 +80,7 @@ from .session import (
     start,
 )
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 _EPOCH = (1980, 1, 1, 0, 0, 0)
 _ZIP_MAIN = (
     b"import sys\n"

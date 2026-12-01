@@ -43,7 +43,7 @@ RULE_KEYS = ("kind", "path", "sub", "decision", "hosts")
 SECRETS = tuple(core.SECRETS)
 
 _LIST_OPTIONS = ("connect", "write", "secret", "protect_read", "read_ok",
-                 "gate", "protect_write")
+                 "gate", "protect_write", "deny_exec", "ask_exec")
 _BOOL_OPTIONS = ("trap_read", "no_handoff", "no_guard", "no_trap_exec")
 
 

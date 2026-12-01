@@ -972,6 +972,60 @@ def test_extra_secrets_and_protect_write_options():
     print("extra secrets and protect-write options: OK")
 
 
+def test_deny_and_ask_exec_serve_programs_execute_only():
+    """--deny-exec/--ask-exec are decided on the kernel's own open of the
+    program, which R1 serves execute-only, so no loader, copy or symlink
+    race gets past them; a loader keeps its rule in the exec trap, as the
+    kernel opens it the same way for every dynamic program."""
+    from libfusebox import session as fb_session
+    with _HomeArea() as a:
+        prog, asked_prog, d = a.p("prog"), a.p("asked"), a.p("dir")
+        loader = a.p("ld-linux-x86-64.so.2")
+        for p in (prog, asked_prog, loader):
+            shutil.copy(shutil.which("true"), p)
+        os.makedirs(d)
+        pol = libfusebox.Policy(deny_exec=[prog, loader, d],
+                                ask_exec=[asked_prog])
+        bp, ba = os.fsencode(prog), os.fsencode(asked_prog)
+        assert pol.decide("exec", bp) == libfusebox.DENY
+        assert pol.decide("exec", bp, True) == libfusebox.DENY
+        assert pol.decide("exec", ba) == libfusebox.ASK
+        assert pol.exec_only() == sorted([bp, ba]), pol.exec_only()
+        args = fb_session.flag_args(deny_exec=[prog], ask_exec=[asked_prog])
+        assert args == ["--deny-exec", prog, "--ask-exec", asked_prog], args
+
+        _need("fuse")
+        tru = os.path.realpath(shutil.which("true"))
+        asked = []
+
+        def deny_all(req):
+            asked.append((req.kind, req.path))
+            return Decision.deny()
+
+        res = libfusebox.run(
+            ["sh", "-c", "%s; echo run=$?; cat %s >/dev/null; echo cat=$?"
+             % (tru, tru)],
+            rung="fuse", deny_exec=[tru], on_ask=deny_all,
+            capture_output=True, text=True)
+        assert "run=126" in res.stdout and "cat=1" in res.stdout, res
+        res = libfusebox.run(
+            ["sh", "-c", "%s && echo ran" % tru],
+            rung="fuse", ask_exec=[tru],
+            on_ask=lambda req: asked.append(req.kind) or Decision.allow_once(),
+            capture_output=True, text=True)
+        assert res.stdout.strip() == "ran" and "exec" in asked, (res, asked)
+        # A program written in this session asks before it runs, decided by
+        # the gate that served the write.
+        fresh = a.p("fresh")
+        res = libfusebox.run(
+            ["sh", "-c", "cp %s %s && %s; echo run=$?" % (tru, fresh, fresh)],
+            rung="fuse", write=[os.path.dirname(fresh)], on_ask=deny_all,
+            capture_output=True, text=True)
+        assert "run=126" in res.stdout, res
+        assert ("exec", fresh) in asked, asked
+    print("deny and ask exec serve programs execute-only: OK")
+
+
 def main():
     test_every_module_is_ascii_python36_and_stdlib_only()
     test_config_loads_validates_and_rejects_broken_files()
@@ -989,6 +1043,7 @@ def main():
         test_fusebox_cli_prompter_answers_unix_socket_requests,
         test_r1_shadows_system_ssh_configs_read_only_as_user,
         test_extra_secrets_and_protect_write_options,
+        test_deny_and_ask_exec_serve_programs_execute_only,
     ):
         try:
             t()
