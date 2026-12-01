@@ -1,6 +1,6 @@
 [project]
 name = "libFUSEbox"
-version = "0.1.1"
+version = "0.1.2"
 description = "Unprivileged Linux FUSE + seccomp-unotify sandbox library with in-place approval."
 readme = "README.md"
 license = {text = "MIT"}
