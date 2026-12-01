@@ -84,7 +84,6 @@ Known differences and gaps:
   filter.  It needs aarch64 syscall numbers and AUDIT_ARCH in
   sc_filter.c, and handlers for the *at-only calls (aarch64 has no open,
   stat, mkdir and the like), then a run on aarch64 hardware.
-- The FUSE server is one thread, as is Python's.
 
 Building
 --------

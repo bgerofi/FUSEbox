@@ -3,7 +3,7 @@
 #define FBX_FUSEBOX_H
 #include "broker.h"
 
-#define FBX_VERSION "0.1.1-c"
+#define FBX_VERSION "0.1.2-c"
 
 /* Bits of fbx_opts.explicit_: options given on the command line, which a
  * --config preset must not override (port of TrackStoreAction). */
