@@ -2919,6 +2919,14 @@ static void build_view(view *o, int sock)
             close(fds[k]);
     }
     int *xclones = o->exec_files.n ? exec_gate(o, sock, uid, gid) : NULL;
+    /* A gate's root is owned by uid 0 until the server reports its owner;
+     * 0 is unmapped here, so creating right in the root would fail.  The
+     * server serves once it has every fd. */
+    for (size_t i = 0; i < o->fuse.n; i++) {
+        struct stat st;
+        if (stat(o->fuse.v[i], &st) != 0)
+            fbx_dbg("stat %s: %s", o->fuse.v[i], strerror(errno));
+    }
     for (size_t i = 0; i < nc; i++) {
         if (syscall(SYS_move_mount, clones[i], "", AT_FDCWD, o->natives.v[i],
                     MOVE_MOUNT_F_EMPTY_PATH) != 0) {
