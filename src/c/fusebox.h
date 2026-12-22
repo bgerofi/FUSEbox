@@ -67,6 +67,28 @@ void config_apply(fbx_opts *o, const jval *doc);
 
 /* fuse.c: the fuse rung (R1). */
 int fuse_run(fbx_opts *o, broker *b);
+/* A session: one R1 view kept for many commands.  open starts o->cmd (the
+ * zygote) in it with ctl as its fd 0 and mask hidden; gate adds a gated
+ * (and, with write, writable) directory for the rest of the session;
+ * close reaps once its processes are killed, reporting the session. */
+typedef struct r1run r1run;
+r1run *r1_session_open(fbx_opts *o, broker *b, int ctl, const char *mask);
+pid_t r1_session_pid(const r1run *r);
+int r1_session_gate(r1run *r, const char *dir, int write, char *err,
+                    size_t n);
+int r1_session_close(r1run *r);
+
+/* sc_run.c: the supervisor's counters now, and the stats file's JSON line
+ * for what they gained since base (NULL: since the start). */
+typedef struct sc_snap sc_snap;
+sc_snap *sc_snap_take(void);
+void sc_stats_json(const sc_snap *base, double wall, const char *rung,
+                   sbuf *out);
+
+/* session.c: fusebox session start|exec|stop|list, and the zygote that
+ * starts a session's commands inside its view (hidden _zygote). */
+int cmd_session(int argc, char **argv, const char *prog);
+int cmd_zygote(int argc, char **argv);
 
 /* landlock.c: the landlock rung (R2). */
 int landlock_run(fbx_opts *o, broker *b);
@@ -115,5 +137,10 @@ int run_inner_pty(fbx_opts *o, char *const *head, int nhead);
 int run_dev_tty(fbx_opts *o, char *const *head, int nhead, int tty_fd);
 extern const char *fbx_argv0;
 int run_exec_opts(fbx_opts *o);
+/* main.c: exec's options into o (exits 2 on a bad one; without need_cmd
+ * no command is required), and the --config file applied (1: failed). */
+void fbx_parse_exec(fbx_opts *o, int argc, char **argv, const char *prog,
+                    int need_cmd);
+int fbx_apply_config(fbx_opts *o);
 
 #endif

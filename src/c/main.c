@@ -29,6 +29,10 @@ static const char PKG_USAGE[] =
     "  libfusebox probe [--json]               what this host supports\n"
     "  libfusebox rules --config FILE          validate and print a JSON "
     "config\n"
+    "  libfusebox session start|exec|stop|list one sandbox kept for many "
+    "commands\n"
+    "                                          (C only; session -h for "
+    "more)\n"
     "\n"
     "Exit status is the command's, 126 when the sandbox could not be set "
     "up and\n"
@@ -147,9 +151,12 @@ static const char *const VIAS[] = {"auto", "fuse", "seccomp", "landlock",
 
 /* Options up to the first word that is not one (or "--"); the rest is
  * the command, as argparse's REMAINDER takes it. */
-static void parse_exec(fbx_opts *o, int argc, char **argv)
+void fbx_parse_exec(fbx_opts *o, int argc, char **argv, const char *p,
+                    int need_cmd)
 {
     int i;
+    if (p)
+        prog = p;
     for (i = 0; i < argc; i++) {
         const char *a = argv[i], *v;
         if (strcmp(a, "--") == 0) {
@@ -235,7 +242,7 @@ static void parse_exec(fbx_opts *o, int argc, char **argv)
     }
     o->cmd = argv + i;
     o->ncmd = argc - i;
-    if (o->ncmd <= 0)
+    if (need_cmd && o->ncmd <= 0)
         usage_error("no command given (put it after --)");
 }
 
@@ -280,7 +287,7 @@ int run_exec_opts(fbx_opts *o)
 }
 
 /* 0, or 1 after a warning: the config could not be loaded. */
-static int apply_config(fbx_opts *o)
+int fbx_apply_config(fbx_opts *o)
 {
     if (!o->config)
         return 0;
@@ -301,8 +308,8 @@ static int cmd_exec(int argc, char **argv, const char *dflt, const char *p)
     opts_init(&o);
     prog = p;
     o.rung = dflt;
-    parse_exec(&o, argc, argv);
-    if (apply_config(&o))
+    fbx_parse_exec(&o, argc, argv, NULL, 1);
+    if (fbx_apply_config(&o))
         return 126;
     return run_exec_opts(&o);
 }
@@ -318,11 +325,11 @@ static int interactive(int argc, char **argv, const char *dflt,
     opts_init(&o);
     prog = p;
     o.rung = dflt;
-    parse_exec(&o, argc, argv);
+    fbx_parse_exec(&o, argc, argv, NULL, 1);
     int asked = (o.explicit_ & EX_ASK) != 0;
     if (asked && !direct)
         usage_error("run answers on the terminal; --ask is for exec");
-    if (apply_config(&o))
+    if (fbx_apply_config(&o))
         return 126;
     if (asked)
         return run_exec_opts(&o);
@@ -369,6 +376,8 @@ static int cli_main(int argc, char **argv)
         return cmd_prompter(argc - 1, argv + 1);
     if (!strcmp(sub, "rules"))
         return cmd_rules(argc - 1, argv + 1, "fusebox-cli rules");
+    if (!strcmp(sub, "session"))
+        return cmd_session(argc - 1, argv + 1, "fusebox-cli session");
     return interactive(argc, argv, "fuse", "fusebox-cli", 1);
 }
 
@@ -395,6 +404,8 @@ static int pkg_main(int argc, char **argv)
         return cmd_prompter(argc - 1, argv + 1);
     if (!strcmp(sub, "rules"))
         return cmd_rules(argc - 1, argv + 1, "libfusebox rules");
+    if (!strcmp(sub, "session"))
+        return cmd_session(argc - 1, argv + 1, "libfusebox session");
     fputs(PKG_USAGE, stderr);
     return 2;
 }
@@ -407,6 +418,8 @@ int main(int argc, char **argv)
     signal(SIGXFSZ, SIG_IGN);
     if (argc >= 2 && !strcmp(argv[1], "_stub"))
         return cmd_stub(argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "_zygote"))
+        return cmd_zygote(argc - 2, argv + 2);
     if (argc > 0 && argv[0])
         fbx_argv0 = argv[0];
     const char *base = strrchr(fbx_argv0, '/');

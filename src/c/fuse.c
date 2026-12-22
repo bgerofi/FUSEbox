@@ -243,6 +243,7 @@ typedef struct view {
     char *exec_probe;            /* startup sentinel name on fuse[0] */
     double fresh_since;          /* < 0: unset */
     int trap_exec;
+    const char *mask;            /* a session's dir, hidden in the view */
 } view;
 
 /* Readers per gate at most: the fds of one gate go in one message. */
@@ -324,7 +325,8 @@ typedef struct server {
     view *o;
     broker *b;
     gate *gates;
-    int ngates, started, nthreads;
+    int ngates, started, nthreads;   /* ngates, started: atomic */
+    int extra, capgates;         /* gate slots kept for a session's adds */
     pthread_mutex_t plock;       /* pending, intr, early, questions, eintr */
     pend *pending;
     long ops, questions, lost, eintr;   /* ops, lost: atomic */
@@ -1797,6 +1799,30 @@ static int clone_dev(gate *g)
     return g->fd;
 }
 
+static void start_gate(server *s, gate *g)
+{
+    /* the child sends no clones of the execute-only gate */
+    int m = g->exec ? 1 : s->nthreads > 1 ? s->nthreads : 1;
+    g->w = xcalloc((size_t)m, sizeof *g->w);
+    g->nw = m;
+    int up = 0;
+    for (int k = 0; k < m; k++) {
+        worker *w = &g->w[k];
+        w->g = g;
+        w->fd = k ? clone_dev(g) : g->fd;
+        w->c.fd = w->fd;
+        w->c.buf = xmalloc(BUFSZ);
+        w->c.obuf = xmalloc(MAX_WRITE);
+        if (pthread_create(&w->th, NULL, worker_main, w) == 0) {
+            w->started = 1;
+            up++;
+        } else
+            flog("%s: cannot start reader %d", g->root, k + 1);
+    }
+    if (!up)
+        g->exited = 1;
+}
+
 static void start_workers(server *s)
 {
     struct sigaction sa;
@@ -1804,29 +1830,8 @@ static void start_workers(server *s)
     sa.sa_handler = on_wake;     /* no SA_RESTART: read() returns EINTR */
     sigemptyset(&sa.sa_mask);
     sigaction(WAKE_SIG, &sa, NULL);
-    int n = s->nthreads > 1 ? s->nthreads : 1;
-    for (int i = 0; i < s->ngates; i++) {
-        gate *g = &s->gates[i];
-        int m = g->exec ? 1 : n;     /* the child sends no clones of it */
-        g->w = xcalloc((size_t)m, sizeof *g->w);
-        g->nw = m;
-        int up = 0;
-        for (int k = 0; k < m; k++) {
-            worker *w = &g->w[k];
-            w->g = g;
-            w->fd = k ? clone_dev(g) : g->fd;
-            w->c.fd = w->fd;
-            w->c.buf = xmalloc(BUFSZ);
-            w->c.obuf = xmalloc(MAX_WRITE);
-            if (pthread_create(&w->th, NULL, worker_main, w) == 0) {
-                w->started = 1;
-                up++;
-            } else
-                flog("%s: cannot start reader %d", g->root, k + 1);
-        }
-        if (!up)
-            g->exited = 1;
-    }
+    for (int i = 0; i < s->ngates; i++)
+        start_gate(s, &s->gates[i]);
 }
 
 /* Stops g's readers and closes it.  A reader blocks in read() until a call
@@ -2108,8 +2113,8 @@ static void srv_loop(server *s, int sig_r)
     double deadline = 0;
     int armed = 0;
     for (;;) {
-        int nl = 0;
-        for (int i = 0; i < s->ngates; i++) {
+        int nl = 0, ng = __atomic_load_n(&s->ngates, __ATOMIC_ACQUIRE);
+        for (int i = 0; i < ng; i++) {
             gate *g = &s->gates[i];
             if (!g->open)
                 continue;
@@ -2159,7 +2164,7 @@ static void srv_loop(server *s, int sig_r)
             check_intr(s);
         pthread_mutex_unlock(&s->plock);
     }
-    for (int i = 0; i < s->ngates; i++)
+    for (int i = 0; i < __atomic_load_n(&s->ngates, __ATOMIC_ACQUIRE); i++)
         shut_gate(&s->gates[i]);
 }
 
@@ -2234,7 +2239,8 @@ static void *serve_main(void *arg)
         free(nspare);
         return NULL;
     }
-    s->gates = xcalloc((size_t)want, sizeof *s->gates);
+    s->capgates = want + s->extra;
+    s->gates = xcalloc((size_t)s->capgates, sizeof *s->gates);
     s->ngates = want;
     for (int i = 0; i < want; i++) {
         gate *g = &s->gates[i];
@@ -2255,7 +2261,7 @@ static void *serve_main(void *arg)
     T = &s->cc;
     s->cc.obuf = xmalloc(MAX_WRITE);
     start_workers(s);
-    s->started = 1;
+    __atomic_store_n(&s->started, 1, __ATOMIC_RELEASE);
     srv_loop(s, a->sig_r);
     return NULL;
 }
@@ -2951,6 +2957,10 @@ static void build_view(view *o, int sock)
             vfail(a0, "mount devpts");
         mount("/dev/pts/ptmx", "/dev/ptmx", NULL, MS_BIND, NULL);
     }
+    /* A session's control socket stays out of reach of what runs in it. */
+    if (o->mask && mount("fusebox", o->mask, "tmpfs", MS_RDONLY | MS_NOSUID
+                         | MS_NODEV | MS_NOEXEC, "mode=000,size=4k") != 0)
+        vfail(a0, "hide the session directory");
     if (chdir(cwd) != 0)
         vfail(a0, cwd);
     if (o->exec_probe && o->fuse.n) {
@@ -3009,7 +3019,7 @@ static void on_ready(void *arg)
     }
 }
 
-typedef struct prep_arg { view *o; int src, fb; mode_t old; } prep_arg;
+typedef struct prep_arg { view *o; int src, fb, ctl; mode_t old; } prep_arg;
 
 static void prep(void *arg)
 {
@@ -3017,17 +3027,43 @@ static void prep(void *arg)
     umask(p->old);
     close(p->src);
     build_view(p->o, p->fb);
+    if (p->ctl > 0) {            /* a session's zygote reads fd 0 */
+        if (dup2(p->ctl, 0) < 0)
+            vfail(p->o->argv0, "dup2");
+        close(p->ctl);
+    }
 }
 
 /* ---- entry points ---- */
 
-int fuse_run(fbx_opts *opts, broker *b)
+/* A running R1 sandbox: its server, the server's thread, and the pid
+ * reaped at the end (the command's, or a session's zygote). */
+struct r1run {
+    fbx_opts *opts;
+    broker *b;
+    view *o;
+    server *s;
+    bw_launch *bw;
+    strvec ssh;                  /* bw keeps a pointer: lives to bw_close */
+    int *gfds;
+    int sig[2];
+    pthread_t th;
+    pid_t pid;                   /* < 0: the server is up, nothing runs */
+    double t0;
+    mode_t old;
+};
+
+/* Builds the view and starts opts->cmd in it.  For a session ctl >= 0
+ * becomes the command's fd 0, mask is hidden in the view and extra gate
+ * slots are kept for later.  NULL when nothing could start. */
+static r1run *r1_start(fbx_opts *opts, broker *b, int ctl, const char *mask,
+                       int extra)
 {
     view *o = xcalloc(1, sizeof *o);
     r1_view(opts, o);
     if (!o->fuse.n) {
         fbx_warn("R1: no writable directory to gate; nothing ran");
-        return 126;
+        return NULL;
     }
     const char *launcher = opts->r1_launcher;
     if (!launcher) {
@@ -3035,8 +3071,12 @@ int fuse_run(fbx_opts *opts, broker *b)
         launcher = r1_launcher(NULL, why, sizeof why);
         if (!launcher) {
             fbx_warn("R1 cannot build its view here (%s); nothing ran", why);
-            return 126;
+            return NULL;
         }
+    }
+    if (ctl >= 0 && !strcmp(launcher, "bwrap")) {
+        fbx_warn("R1 sessions need user namespaces, not bwrap; nothing ran");
+        return NULL;
     }
     const char *via = r1_read_via(opts, &o->fuse);
     o->private_pts = opts->guard;
@@ -3047,6 +3087,7 @@ int fuse_run(fbx_opts *opts, broker *b)
     opts->gate_reads = opts->trap_read;
     opts->host_paths = 1;
     o->argv0 = opts->cmd[0];
+    o->mask = mask;
     if (!o->quiet) {
         sbuf gs = {0}, ns = {0};
         flog("view built by %s; reads gated by: %s", launcher, via);
@@ -3088,30 +3129,35 @@ int fuse_run(fbx_opts *opts, broker *b)
         sb_free(&xs);
     }
     size_t ng = o->fuse.n + (o->exec_files.n ? 1 : 0);
+    r1run *r = xcalloc(1, sizeof *r);
+    r->opts = opts;
+    r->b = b;
+    r->o = o;
+    r->pid = -1;
     mode_t old = umask(0);
+    r->old = old;
     bw_launch *bw = NULL;
-    strvec ssh = {0};            /* bw keeps a pointer: lives to bw_close */
     int *gfds = NULL;
-    int sv[2] = {-1, -1}, sig[2], ap[2];
+    int sv[2] = {-1, -1}, ap[2];
     if (!strcmp(launcher, "bwrap")) {
         for (int i = 0; i < o->nssh; i++)
-            sv_push(&ssh, o->ssh[i].dst);
+            sv_push(&r->ssh, o->ssh[i].dst);
         bw = bw_new(opts->cmd, old, &o->fuse, &o->natives, o->private_pts,
-                    &ssh, &o->exec_files, o->exec_probe);
+                    &r->ssh, &o->exec_files, o->exec_probe);
         gfds = xcalloc(ng, sizeof *gfds);
         char err[1024];
         if (bw_mount_gates(bw, gfds, err, sizeof err) != 0) {
             umask(old);
             fbx_warn("R1: cannot mount the gates (%s); nothing ran", err);
             bw_close(bw);
-            return 126;
+            return NULL;
         }
     } else if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
         fbx_warn("R1: %s; nothing ran", strerror(errno));
         umask(old);
-        return 126;
+        return NULL;
     }
-    if (pipe2(sig, O_NONBLOCK | O_CLOEXEC) != 0 ||
+    if (pipe2(r->sig, O_NONBLOCK | O_CLOEXEC) != 0 ||
         pipe2(ap, O_NONBLOCK | O_CLOEXEC) != 0) {
         fbx_warn("R1: %s; nothing ran", strerror(errno));
         if (bw) {
@@ -3123,13 +3169,14 @@ int fuse_run(fbx_opts *opts, broker *b)
             close(sv[1]);
         }
         umask(old);
-        return 126;
+        return NULL;
     }
     server *s = xcalloc(1, sizeof *s);
     s->o = o;
     s->b = b;
     s->bw = bw;
     s->nthreads = o->fuse_threads;
+    s->extra = extra;
     const char *nfe = getenv("LVSB_NO_FMODE_EXEC");
     s->no_fmode_exec = nfe && *nfe;
     s->probe_active = 1;
@@ -3141,10 +3188,9 @@ int fuse_run(fbx_opts *opts, broker *b)
     srvarg *sa = xcalloc(1, sizeof *sa);
     sa->s = s;
     sa->src = sv[0];
-    sa->sig_r = sig[0];
+    sa->sig_r = r->sig[0];
     sa->fds = gfds;
-    pthread_t th;
-    if (pthread_create(&th, NULL, serve_main, sa) != 0) {
+    if (pthread_create(&r->th, NULL, serve_main, sa) != 0) {
         fbx_warn("R1: cannot start the server thread; nothing ran");
         if (bw) {
             for (size_t i = 0; i < ng; i++)
@@ -3152,40 +3198,43 @@ int fuse_run(fbx_opts *opts, broker *b)
             bw_close(bw);
         }
         umask(old);
-        return 126;
+        return NULL;
     }
-    double t0;
-    pid_t pid;
+    r->s = s;
+    r->bw = bw;
+    r->gfds = gfds;
     ready_arg ra = {bw, s, opts, o};
     if (bw) {
-        pid = sc_start(opts, b, NULL, NULL, 0, &t0, bw_spawn, bw,
-                       on_ready, &ra);
+        r->pid = sc_start(opts, b, NULL, NULL, 0, &r->t0, bw_spawn, bw,
+                          on_ready, &ra);
     } else {
         prep_arg pa;
         pa.o = o;
         pa.src = sv[0];
         pa.fb = sv[1];
         pa.old = old;
-        pid = sc_start(opts, b, prep, &pa, 0, &t0, NULL, NULL,
-                       on_ready, &ra);
+        pa.ctl = ctl;
+        r->pid = sc_start(opts, b, prep, &pa, 0, &r->t0, NULL, NULL,
+                          on_ready, &ra);
         close(sv[1]);
     }
-    int code;
-    if (pid < 0) {
-        fbx_warn("sandbox setup failed; nothing ran");
-        code = 126;
-    } else
-        code = sc_finish(opts, pid, t0, "fuse");
+    return r;
+}
+
+/* Ends the server once the command's tree is gone; returns code. */
+static int r1_end(r1run *r, int code)
+{
+    server *s = r->s;
     /* The server stays: a caller check waits on bw_ns, so bw outlives it
      * (bw_close only takes down what the host still has mounted). */
-    if (bw)
-        bw_release(bw);
+    if (r->bw)
+        bw_release(r->bw);
     __atomic_store_n(&s->status_set, 1, __ATOMIC_RELEASE);
-    if (write(sig[1], "x", 1) < 0) {
+    if (write(r->sig[1], "x", 1) < 0) {
         /* the loop polls with a timeout once the status is set */
     }
-    pthread_join(th, NULL);
-    if (s->started && opts->verbose)
+    pthread_join(r->th, NULL);
+    if (s->started && r->opts->verbose)
         flog("ops %ld, questions %ld, lost %ld, eintr %ld, outsiders %d",
              s->ops, s->questions, s->lost, s->eintr, s->outsiders);
     /* Late answers (broker_close settles what is still open) go nowhere;
@@ -3193,13 +3242,254 @@ int fuse_run(fbx_opts *opts, broker *b)
     pthread_mutex_lock(&s->alock);
     s->dead = 1;
     pthread_mutex_unlock(&s->alock);
-    if (bw) {
-        bw_close(bw);
+    if (r->bw) {
+        bw_close(r->bw);
         s->bw = NULL;
     }
-    sv_free(&ssh);
-    free(gfds);
-    umask(old);
+    sv_free(&r->ssh);
+    free(r->gfds);
+    umask(r->old);
     return code;
+}
+
+int fuse_run(fbx_opts *opts, broker *b)
+{
+    r1run *r = r1_start(opts, b, -1, NULL, 0);
+    if (!r)
+        return 126;
+    int code;
+    if (r->pid < 0) {
+        fbx_warn("sandbox setup failed; nothing ran");
+        code = 126;
+    } else
+        code = sc_finish(opts, r->pid, r->t0, "fuse");
+    return r1_end(r, code);
+}
+
+/* ---- sessions: one view for many commands (session.c) ---- */
+
+#define SESSION_GATES 64         /* gates a session may add */
+
+r1run *r1_session_open(fbx_opts *opts, broker *b, int ctl, const char *mask)
+{
+    r1run *r = r1_start(opts, b, ctl, mask, SESSION_GATES);
+    if (r && r->pid < 0) {
+        fbx_warn("sandbox setup failed; nothing ran");
+        r1_end(r, 126);
+        return NULL;
+    }
+    return r;
+}
+
+pid_t r1_session_pid(const r1run *r)
+{
+    return r->pid;
+}
+
+/* Once the daemon has killed what ran in the session: reaps, reports
+ * the session's stats and ends the server. */
+int r1_session_close(r1run *r)
+{
+    return r1_end(r, sc_finish(r->opts, r->pid, r->t0, "fuse"));
+}
+
+/* The fds a gate helper sent, or 0 with its error text in err. */
+static int recv_fds(int sock, int *v, int max, char *err, size_t n)
+{
+    char data[256];
+    struct iovec iov;
+    union {
+        struct cmsghdr h;
+        char buf[CMSG_SPACE(MAX_READERS * sizeof(int))];
+    } cm;
+    struct msghdr mh;
+    memset(&mh, 0, sizeof mh);
+    iov.iov_base = data;
+    iov.iov_len = sizeof data - 1;
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = cm.buf;
+    mh.msg_controllen = sizeof cm.buf;
+    ssize_t r;
+    do
+        r = recvmsg(sock, &mh, MSG_CMSG_CLOEXEC);
+    while (r < 0 && errno == EINTR);
+    struct cmsghdr *ch = r > 0 ? CMSG_FIRSTHDR(&mh) : NULL;
+    if (ch && ch->cmsg_level == SOL_SOCKET && ch->cmsg_type == SCM_RIGHTS) {
+        int k = (int)((ch->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+        memcpy(v, CMSG_DATA(ch), (size_t)(k < max ? k : max) * sizeof(int));
+        return k < max ? k : max;
+    }
+    data[r > 0 ? r : 0] = 0;
+    snprintf(err, n, "%s", r > 0 ? data : "the gate helper died");
+    return 0;
+}
+
+/* Mounts a gate over dir inside the sandbox pid runs in: a child joins
+ * its user and mount namespaces (it owns them, as their creator's user)
+ * and sends back the /dev/fuse fd and its clones.  Their count, or 0. */
+static int gate_mount(pid_t pid, const char *dir, int nr, int *fds,
+                      char *err, size_t n)
+{
+    char p[64];
+    snprintf(p, sizeof p, "/proc/%d/ns/user", (int)pid);
+    int ufd = open(p, O_RDONLY | O_CLOEXEC);
+    snprintf(p, sizeof p, "/proc/%d/ns/mnt", (int)pid);
+    int mfd = ufd >= 0 ? open(p, O_RDONLY | O_CLOEXEC) : -1;
+    int sp[2] = {-1, -1};
+    if (mfd < 0 || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp)) {
+        snprintf(err, n, "the sandbox is gone: %s", strerror(errno));
+        if (ufd >= 0)
+            close(ufd);
+        if (mfd >= 0)
+            close(mfd);
+        return 0;
+    }
+    unsigned uid = (unsigned)getuid(), gid = (unsigned)getgid();
+    pid_t h = fork();
+    if (h == 0) {
+        char msg[PATH_MAX + 128], mo[160];
+        const char *step = "setns user";
+        int v[MAX_READERS], k;
+        if (setns(ufd, CLONE_NEWUSER) != 0)
+            goto fail;
+        step = "setns mnt";
+        if (setns(mfd, CLONE_NEWNS) != 0)
+            goto fail;
+        step = "open /dev/fuse";
+        if ((v[0] = open("/dev/fuse", O_RDWR | O_CLOEXEC)) < 0)
+            goto fail;
+        snprintf(mo, sizeof mo, "fd=%d,rootmode=40000,user_id=%u,"
+                 "group_id=%u,allow_other", v[0], uid, gid);
+        step = "mount fuse";
+        if (mount("fusegate", dir, "fuse", MS_NOSUID | MS_NODEV, mo) != 0)
+            goto fail;
+        uint32_t src = (uint32_t)v[0];
+        for (k = 1; k < nr && k < MAX_READERS; k++) {
+            int c = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+            if (c < 0)
+                break;
+            if (ioctl(c, FUSE_DEV_IOC_CLONE, &src) != 0) {
+                close(c);
+                break;
+            }
+            v[k] = c;
+        }
+        _exit(send_fds(sp[1], v, k) == 0 ? 0 : 1);
+    fail:
+        snprintf(msg, sizeof msg, "%s %s: %s", step, dir, strerror(errno));
+        if (write(sp[1], msg, strlen(msg)) < 0) {
+            /* the parent reports the helper's death instead */
+        }
+        _exit(1);
+    }
+    close(sp[1]);
+    close(ufd);
+    close(mfd);
+    int k = 0;
+    if (h < 0) {
+        snprintf(err, n, "fork: %s", strerror(errno));
+    } else {
+        int st;
+        k = recv_fds(sp[0], fds, MAX_READERS, err, n);
+        while (waitpid(h, &st, 0) < 0 && errno == EINTR)
+            ;
+    }
+    close(sp[0]);
+    return k;
+}
+
+/* Stats dir from inside the sandbox pid runs in, once its gate serves:
+ * the root's owner is uid 0 (unmapped there) until the server reports it,
+ * and creating right in the root fails until then. */
+static void gate_touch(pid_t pid, const char *dir)
+{
+    char p[64];
+    snprintf(p, sizeof p, "/proc/%d/ns/user", (int)pid);
+    int ufd = open(p, O_RDONLY | O_CLOEXEC);
+    snprintf(p, sizeof p, "/proc/%d/ns/mnt", (int)pid);
+    int mfd = ufd >= 0 ? open(p, O_RDONLY | O_CLOEXEC) : -1;
+    pid_t h = mfd >= 0 ? fork() : -1;
+    if (h == 0) {
+        struct stat st;
+        _exit(setns(ufd, CLONE_NEWUSER) || setns(mfd, CLONE_NEWNS) ||
+              stat(dir, &st) ? 1 : 0);
+    }
+    if (ufd >= 0)
+        close(ufd);
+    if (mfd >= 0)
+        close(mfd);
+    int st;
+    while (h > 0 && waitpid(h, &st, 0) < 0 && errno == EINTR)
+        ;
+}
+
+/* Adds dir to a running session: a rule allowing writes under it (write)
+ * and, unless a gate or the native scratch already covers it, a new gate
+ * over it, kept for the rest of the session.  0, or -1 with err set. */
+int r1_session_gate(r1run *r, const char *dir, int write, char *err,
+                    size_t n)
+{
+    view *o = r->o;
+    server *s = r->s;
+    char *d = canon(dir);
+    if (!is_dir(d) || !strcmp(d, "/")) {
+        snprintf(err, n, "%s: %s", dir, strcmp(d, "/") ?
+                 "not a directory" : "the root cannot be gated");
+        free(d);
+        return -1;
+    }
+    if (under_any(d, &o->fuse) || under_any(d, &o->natives)) {
+        if (write)
+            policy_add(r->b->pol, K_WRITE, d, 1, D_ALLOW, 0);
+        free(d);
+        return 0;
+    }
+    if (access(d, W_OK) != 0) {
+        snprintf(err, n, "%s: %s", d, strerror(errno));
+        free(d);
+        return -1;
+    }
+    for (int t = 0; !__atomic_load_n(&s->started, __ATOMIC_ACQUIRE); t++) {
+        if (t >= 500) {
+            snprintf(err, n, "the session's server is not up");
+            free(d);
+            return -1;
+        }
+        poll(NULL, 0, 10);
+    }
+    int i = s->ngates;           /* only this thread adds gates */
+    if (i >= s->capgates) {
+        snprintf(err, n, "%s: the session has no room for more gates", d);
+        free(d);
+        return -1;
+    }
+    int fds[MAX_READERS];
+    int k = gate_mount(r->pid, d, o->fuse_threads, fds, err, n);
+    if (k < 1) {
+        free(d);
+        return -1;
+    }
+    sv_pushn(&o->fuse, d);
+    gate *g = &s->gates[i];
+    gate_init(g, s, fds[0], d);
+    if (k > 1) {
+        g->spare = xmalloc((size_t)(k - 1) * sizeof(int));
+        memcpy(g->spare, fds + 1, (size_t)(k - 1) * sizeof(int));
+        g->nspare = k - 1;
+    }
+    start_gate(s, g);
+    __atomic_store_n(&s->ngates, i + 1, __ATOMIC_RELEASE);
+    gate_touch(r->pid, d);
+    if (!__atomic_load_n(&s->exec_fallback, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&SUP.lock);
+        sv_pushn(&SUP.fuse_exec, xasprintf("%s/", d));
+        pthread_mutex_unlock(&SUP.lock);
+    }
+    if (write)
+        policy_add(r->b->pol, K_WRITE, d, 1, D_ALLOW, 0);
+    if (!o->quiet)
+        flog("session: gated %s", d);
+    return 0;
 }
 

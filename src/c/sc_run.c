@@ -399,6 +399,15 @@ static int reap(pid_t pid)
     }
 }
 
+/* Counters summed over the workers at one moment: per-call stats in a
+ * session are the difference between two of these. */
+struct sc_snap {
+    long n[SC_NSYS][OC_N];
+    double t[SC_NSYS][OC_N];
+    long denied;
+    int nworkers;
+};
+
 typedef struct agg { int nr, oc; long n; double t; } agg;
 
 static int agg_cmp(const void *x, const void *y)
@@ -420,77 +429,126 @@ static const char *nr_name(int nr, char *tmp, size_t sz)
     return tmp;
 }
 
-static void report(double wall, const char *out, const char *rung)
+sc_snap *sc_snap_take(void)
 {
-    agg *ag = NULL;
-    int na = 0, nw;
-    long total = 0;
-    double busy = 0;
+    sc_snap *s = xcalloc(1, sizeof *s);
     pthread_mutex_lock(&SUP.lock);
-    nw = SUP.nworkers;
+    s->nworkers = SUP.nworkers;
+    for (int i = 0; i < SUP.nworkers; i++)
+        for (int nr = 0; nr < SC_NSYS; nr++)
+            for (int oc = 0; oc < OC_N; oc++) {
+                s->n[nr][oc] += SUP.workers[i]->stats[nr][oc].n;
+                s->t[nr][oc] += SUP.workers[i]->stats[nr][oc].t;
+            }
+    s->denied = SUP.ndenied;
+    pthread_mutex_unlock(&SUP.lock);
+    return s;
+}
+
+typedef struct tally {
+    agg *ag;
+    int na, nw;
+    long total, denied;
+    double busy;
+} tally;
+
+/* What the counters gained since base (since the start without one). */
+static void collect(const sc_snap *base, tally *ty)
+{
+    sc_snap *now = sc_snap_take();
+    memset(ty, 0, sizeof *ty);
+    ty->nw = now->nworkers;
     for (int nr = 0; nr < SC_NSYS; nr++)
         for (int oc = 0; oc < OC_N; oc++) {
-            long n = 0;
-            double t = 0;
-            for (int i = 0; i < nw; i++) {
-                n += SUP.workers[i]->stats[nr][oc].n;
-                t += SUP.workers[i]->stats[nr][oc].t;
-            }
-            if (!n)
+            long n = now->n[nr][oc] - (base ? base->n[nr][oc] : 0);
+            double t = now->t[nr][oc] - (base ? base->t[nr][oc] : 0);
+            if (n <= 0)
                 continue;
-            ag = xrealloc(ag, (size_t)(na + 1) * sizeof *ag);
-            ag[na].nr = nr;
-            ag[na].oc = oc;
-            ag[na].n = n;
-            ag[na++].t = t;
-            total += n;
-            busy += t;
+            ty->ag = xrealloc(ty->ag, (size_t)(ty->na + 1) * sizeof *ty->ag);
+            ty->ag[ty->na].nr = nr;
+            ty->ag[ty->na].oc = oc;
+            ty->ag[ty->na].n = n;
+            ty->ag[ty->na++].t = t;
+            ty->total += n;
+            ty->busy += t;
         }
+    ty->denied = now->denied - (base ? base->denied : 0);
+    free(now);
+    if (ty->na > 1)
+        qsort(ty->ag, (size_t)ty->na, sizeof *ty->ag, agg_cmp);
+}
+
+/* The stats file's JSON line; decisions and bugs are the whole run's. */
+static void stats_line(const tally *ty, double wall, const char *rung,
+                       const char *dec, sbuf *j)
+{
+    char tmp[16];
+    const char *label = getenv("LVSB_LABEL");
+    pthread_mutex_lock(&SUP.lock);
+    int nbugs = (int)SUP.bugs.n;
     pthread_mutex_unlock(&SUP.lock);
-    if (na > 1)
-        qsort(ag, (size_t)na, sizeof *ag, agg_cmp);
+    sb_puts(j, "{\"rung\": ");
+    sb_json_str(j, rung);
+    sb_puts(j, ", \"mode\": ");
+    sb_json_str(j, SUP.mode);
+    sb_printf(j, ", \"trap_read\": %s, \"threads\": %d, \"wall\": %.6f, "
+              "\"notifications\": %ld, \"handler_s\": %.6f, "
+              "\"denied\": %ld, \"bugs\": %d, \"decisions\": ",
+              SUP.trap_read ? "true" : "false", ty->nw, wall, ty->total,
+              ty->busy, ty->denied, nbugs);
+    sb_puts(j, dec && *dec ? dec : "{}");
+    sb_puts(j, ", \"per\": {");
+    for (int i = 0; i < ty->na; i++) {
+        char key[64];
+        snprintf(key, sizeof key, "%s/%s",
+                 nr_name(ty->ag[i].nr, tmp, sizeof tmp),
+                 sc_oc_name[ty->ag[i].oc]);
+        if (i)
+            sb_puts(j, ", ");
+        sb_json_str(j, key);
+        sb_printf(j, ": [%ld, %.9f]", ty->ag[i].n, ty->ag[i].t);
+    }
+    sb_puts(j, "}, \"label\": ");
+    sb_json_str(j, label ? label : "");
+    sb_puts(j, "}\n");
+}
+
+void sc_stats_json(const sc_snap *base, double wall, const char *rung,
+                   sbuf *out)
+{
+    tally ty;
+    collect(base, &ty);
+    sbuf dec = {0};
+    broker_summary(SUP.b, &dec);
+    stats_line(&ty, wall, rung, sb_str(&dec), out);
+    sb_free(&dec);
+    free(ty.ag);
+}
+
+static void report(double wall, const char *out, const char *rung)
+{
+    tally ty;
+    collect(NULL, &ty);
     char tmp[16];
     fprintf(stderr, "libfusebox: rung=%s mode=%s%s threads=%d wall=%.3fs "
             "notifications=%ld handler=%.3fs denied=%ld\n", rung, SUP.mode,
-            SUP.trap_read ? "+read" : "", nw, wall, total, busy, SUP.ndenied);
-    for (int i = 0; i < na; i++)
+            SUP.trap_read ? "+read" : "", ty.nw, wall, ty.total, ty.busy,
+            ty.denied);
+    for (int i = 0; i < ty.na; i++)
         fprintf(stderr, "libfusebox:   %-12s %-8s %8ld  %7.1f us\n",
-                nr_name(ag[i].nr, tmp, sizeof tmp), sc_oc_name[ag[i].oc],
-                ag[i].n, 1e6 * ag[i].t / (double)ag[i].n);
+                nr_name(ty.ag[i].nr, tmp, sizeof tmp),
+                sc_oc_name[ty.ag[i].oc], ty.ag[i].n,
+                1e6 * ty.ag[i].t / (double)ty.ag[i].n);
     sbuf dec = {0};
     broker_summary(SUP.b, &dec);
     fprintf(stderr, "libfusebox: decisions %s\n", sb_str(&dec));
     pthread_mutex_lock(&SUP.lock);
     for (size_t i = 0; i < (size_t)SUP.bugs.n; i++)
         fprintf(stderr, "libfusebox: BUG %s\n", SUP.bugs.v[i]);
-    int nbugs = (int)SUP.bugs.n;
     pthread_mutex_unlock(&SUP.lock);
     if (out && *out) {
         sbuf j = {0};
-        const char *label = getenv("LVSB_LABEL");
-        sb_puts(&j, "{\"rung\": ");
-        sb_json_str(&j, rung);
-        sb_puts(&j, ", \"mode\": ");
-        sb_json_str(&j, SUP.mode);
-        sb_printf(&j, ", \"trap_read\": %s, \"threads\": %d, \"wall\": %.6f, "
-                  "\"notifications\": %ld, \"handler_s\": %.6f, "
-                  "\"denied\": %ld, \"bugs\": %d, \"decisions\": ",
-                  SUP.trap_read ? "true" : "false", nw, wall, total, busy,
-                  SUP.ndenied, nbugs);
-        sb_puts(&j, dec.p ? sb_str(&dec) : "{}");
-        sb_puts(&j, ", \"per\": {");
-        for (int i = 0; i < na; i++) {
-            char key[64];
-            snprintf(key, sizeof key, "%s/%s",
-                     nr_name(ag[i].nr, tmp, sizeof tmp), sc_oc_name[ag[i].oc]);
-            if (i)
-                sb_puts(&j, ", ");
-            sb_json_str(&j, key);
-            sb_printf(&j, ": [%ld, %.9f]", ag[i].n, ag[i].t);
-        }
-        sb_puts(&j, "}, \"label\": ");
-        sb_json_str(&j, label ? label : "");
-        sb_puts(&j, "}\n");
+        stats_line(&ty, wall, rung, sb_str(&dec), &j);
         FILE *f = fopen(out, "a");
         if (!f) {
             fbx_warn("cannot write %s: %s", out, strerror(errno));
@@ -501,8 +559,9 @@ static void report(double wall, const char *out, const char *rung)
         sb_free(&j);
     }
     sb_free(&dec);
-    free(ag);
+    free(ty.ag);
 }
+
 
 /* Waits for the tree to end, reports, and turns the command's status
  * into ours (128+signal for a signal, as a shell does). */
