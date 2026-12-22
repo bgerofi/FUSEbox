@@ -94,6 +94,7 @@ From the top of the repository (the Makefile is there):
     make static ZIG=...  # build/fusebox-x86_64, static musl via zig cc
     make static-arm ZIG=...  # build/fusebox-aarch64 (no rung yet: TODO)
     make test            # tests/python against both, then tests/c/cmp.sh
+                         # and tests/c/session.sh
 
 ZIG is a command that runs zig, for example "python3 -m ziglang" with the
 ziglang wheel installed.  All three build without warnings.  Sizes:
@@ -115,10 +116,44 @@ The default rung of `fusebox exec` is seccomp, as in libfusebox exec.
 FUSEBOX_BIN=/path/fusebox makes the Python libfusebox start this binary
 instead of itself, so a Python session or test drives the C sandbox.
 
+Sessions
+--------
+
+A session keeps one R1 view for many commands, so a harness that runs a
+command per tool call builds the view once: a call to `true` takes about
+20 ms instead of about 45 ms with exec.
+
+    id=$(build/fusebox session start --ask allow --write "$PWD")
+    build/fusebox session exec --session "$id" -- make
+    FUSEBOX_SESSION=$id build/fusebox session exec --write /srv/out -- sh
+    build/fusebox session stop --session "$id" --stats s.jsonl
+    build/fusebox session list
+
+`start` takes exec's options (the rung is always fuse), prints the id
+(`--id NAME` picks it) and returns once the sandbox runs.  `exec` passes
+its own stdio fds, cwd, umask and environment, forwards the signals it
+gets and exits with the command's status, 126 when the session is gone.
+Its `--write DIR` and `--gate DIR` gate DIR in the running sandbox (or
+add only the write rule when a gate covers it) for the rest of the
+session, and `--write` forgets the denials answered so far under DIR.  A
+cwd outside every gate is gated, read-only.  `exec --stats F` appends the
+call's stats, `stop --stats F` the session's.  Answers and fresh_since
+hold for the whole session; calls in one session and sessions run in
+parallel.
+
+A call ends when its whole process tree has, so background processes do
+not outlive it yet.  Each session is a daemon with a socket and a log,
+DIR/ID.sock and DIR/ID.log, where DIR is $FUSEBOX_SESSION_DIR or
+/tmp/fusebox-UID.  The daemon answers only its own uid and never a
+process of its sandbox, in which DIR is masked.  Should the daemon die,
+the running and later calls fail with 126, and a watchdog outside the
+sandbox kills whatever still runs in it.
+
 Testing
 -------
 
     sh tests/c/cmp.sh    # FBX_C=build/fusebox-x86_64: the static build
+    sh tests/c/session.sh
     python3 tests/c/ptycmp.py
 
 cmp.sh runs seventeen cases in each rung of $RUNGS (exit status, death by
@@ -134,7 +169,12 @@ rung leaves /tmp native.  ptycmp.py drives the terminal side through a
 pty in eleven scenarios: each prompter against each exec in both rungs
 (questions, y, n, Ctrl-C), the prompter's peer check, run's inner pty
 (window size and resize, keys, answers) and its /dev/tty and no-terminal
-cases.
+cases.  session.sh checks sessions in 35 cases (exit codes and stdio,
+gates and write rules added by exec, a --write beating an earlier denial,
+stats, parallel calls and sessions, the masked socket and the daemon's
+peer check, signals, nothing left after stop or after the daemon is
+killed); it runs with HOME in its scratch tree, so the rest of the tree
+is outside every gate.
 
 Results on the development host (RHEL 9, kernel 5.14, no Landlock): all
 109 cmp.sh cases agree with RUNGS="seccomp fuse landlock" (landlock

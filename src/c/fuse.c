@@ -3427,6 +3427,15 @@ static void gate_touch(pid_t pid, const char *dir)
 /* Adds dir to a running session: a rule allowing writes under it (write)
  * and, unless a gate or the native scratch already covers it, a new gate
  * over it, kept for the rest of the session.  0, or -1 with err set. */
+static void session_allow(r1run *r, const char *d)
+{
+    policy_add(r->b->pol, K_WRITE, d, 1, D_ALLOW, 0);
+    int n = policy_clear_denials(r->b->pol, K_WRITE, d);
+    if (n && !r->o->quiet)
+        flog("session: forgot %d earlier denial%s under %s", n,
+             n == 1 ? "" : "s", d);
+}
+
 int r1_session_gate(r1run *r, const char *dir, int write, char *err,
                     size_t n)
 {
@@ -3441,7 +3450,7 @@ int r1_session_gate(r1run *r, const char *dir, int write, char *err,
     }
     if (under_any(d, &o->fuse) || under_any(d, &o->natives)) {
         if (write)
-            policy_add(r->b->pol, K_WRITE, d, 1, D_ALLOW, 0);
+            session_allow(r, d);
         free(d);
         return 0;
     }
@@ -3487,7 +3496,7 @@ int r1_session_gate(r1run *r, const char *dir, int write, char *err,
         pthread_mutex_unlock(&SUP.lock);
     }
     if (write)
-        policy_add(r->b->pol, K_WRITE, d, 1, D_ALLOW, 0);
+        session_allow(r, d);
     if (!o->quiet)
         flog("session: gated %s", d);
     return 0;

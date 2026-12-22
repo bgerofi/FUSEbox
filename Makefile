@@ -5,7 +5,8 @@
 #                   TODO: aarch64 support, every rung refuses there, see
 #                   src/c/README.md)
 #   make test       the Python suite against both implementations, then
-#                   tests/c/cmp.sh (C and Python must behave alike)
+#                   tests/c/cmp.sh (C and Python must behave alike) and
+#                   tests/c/session.sh (C sessions)
 #   make clean      remove build/
 # The Python package needs no build step; pip install . builds the wheel.
 CC ?= cc
@@ -44,6 +45,7 @@ test: $(B)/fusebox
 	FUSEBOX_BIN=$(CURDIR)/$(B)/fusebox PYTHONPATH=$(CURDIR)/src/python \
 	    $(PYTHON) -m pytest -q tests/python
 	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/cmp.sh
+	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/session.sh
 
 clean:
 	rm -rf $(B)

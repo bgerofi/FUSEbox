@@ -527,6 +527,9 @@ int policy_add(policy *p, int kind, const char *path, int sub, int dec,
 {
     pthread_mutex_lock(&p->lock);
     policy_put(p, kind, path, sub, dec);
+    if (dec == D_DENY)
+        sv_pushn(&p->denied, xasprintf("%c%c%s", sub ? 't' : 'e',
+                                       '0' + kind, path));
     if (persist && p->save_config) {
         if (dec != D_ALLOW || policy_grantable(p, kind, path, sub)) {
             sbuf r = {0};
@@ -565,6 +568,30 @@ int policy_add(policy *p, int kind, const char *path, int sub, int dec,
     }
     pthread_mutex_unlock(&p->lock);
     return 0;
+}
+
+/* Forgets the denials answered so far for kind at or under dir, so that an
+ * explicit grant (session exec --write) beats an earlier answer for one of
+ * its files; rules from options and config stay.  Returns how many. */
+int policy_clear_denials(policy *p, int kind, const char *dir)
+{
+    size_t i, j = 0;
+    int n = 0;
+    pthread_mutex_lock(&p->lock);
+    for (i = 0; i < p->denied.n; i++) {
+        char *e = p->denied.v[i];
+        if (e[1] - '0' == kind && under_or_eq(e + 2, dir)) {
+            rmap *m = e[0] == 't' ? &p->tree : &p->exact;
+            if (rmap_get(m, kind, e + 2) == D_DENY &&
+                rmap_del(m, kind, e + 2))
+                n++;
+            free(e);
+        } else
+            p->denied.v[j++] = e;
+    }
+    p->denied.n = j;
+    pthread_mutex_unlock(&p->lock);
+    return n;
 }
 
 /* ---- decisions ---- */

@@ -32,6 +32,7 @@ typedef struct policy {
     strvec extra_secret;
     strvec rule_write_roots;
     strvec rule_read_roots;
+    strvec denied;             /* answered denials: 'e'|'t', '0'+kind, path */
     regex_t handoff;
     int has_handoff;
 } policy;
@@ -63,6 +64,7 @@ void policy_put(policy *p, int kind, const char *path, int sub, int dec);
 int policy_add(policy *p, int kind, const char *path, int sub, int dec,
                int persist);
 int policy_handoff(policy *p, const char *path);
+int policy_clear_denials(policy *p, int kind, const char *dir);
 /* Returns D_ALLOW/D_DENY/D_ASK (port of Policy.decide). */
 int policy_decide(policy *p, int kind, const char *path, int fresh);
 /* The programs a rule keeps from running unasked (deny or ask on one

@@ -6,7 +6,9 @@
  * stdio fds; the zygote starts it in the view and the client exits with
  * its status, so a caller only prefixes its command.  `session stop` kills
  * what is left and reports the session.  Approvals, fresh_since and the
- * directories an exec adds hold for the rest of the session.
+ * directories an exec adds hold for the rest of the session; an exec's
+ * --write also forgets the denials answered so far under it.  Should the
+ * daemon die, a watchdog kills whatever still runs in the sandbox.
  *
  * A call ends when its whole process tree has (as exec waits for every
  * process left), so background processes do not outlive their call yet.
@@ -824,6 +826,95 @@ static _Noreturn void daemon_loop(void)
     }
 }
 
+/* What runs in the sandbox once the daemon is gone, however it went, is
+ * killed by a watchdog outside it: the session's filter traps kill(),
+ * which fails (ENOSYS) once the daemon's listener is closed, so nothing
+ * inside could.  The watchdog is forked before any thread exists and keeps
+ * only the read end of a pipe; the daemon sends it the sandbox's user
+ * namespace once the zygote runs, and the daemon's exit closes the pipe.
+ * The sandbox cannot create user namespaces, so that one names all of
+ * it, whatever left the call's process tree. */
+static _Noreturn void watchdog(int fd)
+{
+    char ns[128];
+    size_t n = 0;
+    for (;;) {
+        char c[64];
+        ssize_t k = read(fd, c, sizeof c);
+        if (k < 0 && errno == EINTR)
+            continue;
+        if (k <= 0)
+            break;
+        size_t take = (size_t)k < sizeof ns - 1 - n ? (size_t)k
+                                                    : sizeof ns - 1 - n;
+        memcpy(ns + n, c, take);
+        n += take;
+    }
+    ns[n] = 0;
+    char *nl = strchr(ns, '\n');
+    if (!nl)
+        _exit(0);
+    *nl = 0;
+    pid_t me = getpid(), seen[1024];
+    int nseen = 0;
+    for (int round = 0; round < 250; round++) {
+        int hit = 0;
+        DIR *d = opendir("/proc");
+        struct dirent *e;
+        while (d && (e = readdir(d))) {
+            char *end, path[64], l[128];
+            long p = strtol(e->d_name, &end, 10);
+            if (*end || p <= 1 || p == me)
+                continue;
+            snprintf(path, sizeof path, "/proc/%ld/ns/user", p);
+            ssize_t m = readlink(path, l, sizeof l - 1);
+            if (m <= 0)
+                continue;
+            l[m] = 0;
+            if (strcmp(l, ns))
+                continue;
+            kill((pid_t)p, SIGKILL);
+            hit++;
+            int i = 0;
+            while (i < nseen && seen[i] != (pid_t)p)
+                i++;
+            if (i == nseen && nseen < 1024)
+                seen[nseen++] = (pid_t)p;
+        }
+        if (d)
+            closedir(d);
+        if (!hit)
+            break;
+        poll(NULL, 0, 20);
+    }
+    if (nseen)
+        slog("the daemon is gone: killed %d process%s left in the sandbox",
+             nseen, nseen == 1 ? "" : "es");
+    _exit(0);
+}
+
+/* The pipe's write end for the daemon, or -1 when no watchdog runs. */
+static int watchdog_start(void)
+{
+    int pp[2];
+    if (pipe2(pp, O_CLOEXEC) != 0)
+        return -1;
+    pid_t w = fork();
+    if (w == 0) {
+        close(pp[1]);
+        if (pp[0] != 3 && dup2(pp[0], 3) < 0)
+            _exit(0);
+        close_from(4);
+        watchdog(3);
+    }
+    close(pp[0]);
+    if (w < 0) {
+        close(pp[1]);
+        return -1;
+    }
+    return pp[1];
+}
+
 static int daemon_main(fbx_opts *o, const char *dir, const char *logp,
                        int ready)
 {
@@ -867,6 +958,9 @@ static int daemon_main(fbx_opts *o, const char *dir, const char *logp,
     o->ncmd = 2;
     o->stats = 1;
     S.o = o;
+    int wd = watchdog_start();
+    if (wd < 0)
+        slog("no watchdog: %s", strerror(errno));
     S.b = make_broker(o);
     if (!o->trap_read && o->protect_read.n)
         o->trap_read = 1;
@@ -880,6 +974,18 @@ static int daemon_main(fbx_opts *o, const char *dir, const char *logp,
     }
     S.ctl = cs[0];
     S.t0 = now_wall();
+    if (wd >= 0) {
+        char path[64], l[128];
+        snprintf(path, sizeof path, "/proc/%d/ns/user",
+                 (int)r1_session_pid(S.r));
+        ssize_t m = readlink(path, l, sizeof l - 2);
+        if (m > 0) {
+            l[m++] = '\n';
+            if (write(wd, l, (size_t)m) != m)
+                slog("the watchdog is gone");
+        } else
+            slog("%s: %s", path, strerror(errno));
+    }
     slog("ready: daemon %d, zygote %d", (int)getpid(),
          (int)r1_session_pid(S.r));
     if (write(ready, "ok", 2) != 2)
