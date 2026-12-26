@@ -116,6 +116,16 @@ The default rung of `fusebox exec` is seccomp, as in libfusebox exec.
 FUSEBOX_BIN=/path/fusebox makes the Python libfusebox start this binary
 instead of itself, so a Python session or test drives the C sandbox.
 
+FUSEBOX_FUSE, a comma list read when the fuse rung starts, turns on
+experimental options of its FUSE server for measuring; none is on by
+default.  spin=US has a worker that has just answered a request poll for
+the next one for up to US microseconds before it sleeps (the window halves
+on each miss, down to a sixteenth, and at most spincap=N workers spin at
+once, default 2); rdplus and rdplus_always use READDIRPLUS, cachedir keeps
+directory listings cached, ttl=S sets the entry and attribute cache time
+(default 1 s), and wb turns on the kernel's writeback cache, which goes
+stale when files change outside the sandbox.
+
 Sessions
 --------
 

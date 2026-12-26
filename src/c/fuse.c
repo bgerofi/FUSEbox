@@ -38,8 +38,43 @@
 #define MAX_WRITE (1 << 20)
 #define MAX_PAGES_N 256
 #define BUFSZ (MAX_WRITE + 8192)
-#define TTL_S 1                  /* entry and attribute cache, s */
+#define TTL_S FOPT.ttl           /* entry and attribute cache, s */
 #define TTL_NS 0
+
+/* Experimental kernel-cache options for measuring (FUSEBOX_FUSE, a comma
+ * list: wb, rdplus, rdplus_always, cachedir, ttl=S, spin=US, spincap=N), read
+ * once per run; none is on unless asked. */
+static struct {
+    int wb, rdplus, rdplus_always, cachedir;
+    uint64_t ttl;
+    long spin_us;
+    int spin_cap;
+} FOPT = { 0, 0, 0, 0, 1, 0, 2 };
+
+static void fopt_parse(void)
+{
+    const char *e = getenv("FUSEBOX_FUSE");
+    if (!e || !*e)
+        return;
+    char *dup = strdup(e), *save = NULL;
+    for (char *t = strtok_r(dup, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
+        if (!strcmp(t, "wb"))
+            FOPT.wb = 1;
+        else if (!strcmp(t, "rdplus"))
+            FOPT.rdplus = 1;
+        else if (!strcmp(t, "rdplus_always"))
+            FOPT.rdplus = FOPT.rdplus_always = 1;
+        else if (!strcmp(t, "cachedir"))
+            FOPT.cachedir = 1;
+        else if (!strncmp(t, "ttl=", 4))
+            FOPT.ttl = strtoull(t + 4, NULL, 10);
+        else if (!strncmp(t, "spin=", 5))
+            FOPT.spin_us = strtol(t + 5, NULL, 10);
+        else if (!strncmp(t, "spincap=", 8))
+            FOPT.spin_cap = (int)strtol(t + 8, NULL, 10);
+    }
+    free(dup);
+}
 #define PARK (-1)                /* an op's "wait for the answer" */
 /* FLUSH would only be acknowledged, yet costs a round trip and an inode
  * lock in the kernel on every close: FOPEN_NOFLUSH (7.35) spares both, and
@@ -48,6 +83,8 @@
 #define FOPEN_NOFLUSH (1 << 5)
 #endif
 #define OPEN_FLAGS (FOPEN_KEEP_CACHE | FOPEN_NOFLUSH)
+#define FUSE_DIRENTPLUS_SIZE_N(nl) \
+    FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET_DIRENTPLUS + (nl))
 /* The kernel's open of a file it is about to run (__FMODE_EXEC). */
 #define FMODE_EXEC 040
 /* Synthetic inode used once at startup to verify FMODE_EXEC in FUSE_OPEN. */
@@ -294,6 +331,7 @@ typedef struct worker {
     pthread_t th;
     gate *g;
     int fd, started, done;       /* done: atomic */
+    long spin_win;               /* adaptive spin window, ns */
     ctx c;
 } worker;
 
@@ -330,6 +368,8 @@ typedef struct server {
     pthread_mutex_t plock;       /* pending, intr, early, questions, eintr */
     pend *pending;
     long ops, questions, lost, eintr;   /* ops, lost: atomic */
+    int spinners;                /* atomic: workers spinning now */
+    long spin_hit, spin_miss, spin_ns;  /* atomic */
     intr *intr;
     int nintr, capintr;
     early *early;
@@ -743,9 +783,18 @@ static int op_init(gate *g, const struct fuse_in_header *h,
     o.major = 7;
     o.minor = v[1] < 31 ? v[1] : 31;
     o.max_readahead = v[2];
-    o.flags = (FUSE_ASYNC_READ | FUSE_ATOMIC_O_TRUNC | FUSE_BIG_WRITES |
-               FUSE_AUTO_INVAL_DATA | FUSE_PARALLEL_DIROPS | FUSE_MAX_PAGES |
-               FUSE_CACHE_SYMLINKS) & v[3];
+    uint32_t want = FUSE_ASYNC_READ | FUSE_ATOMIC_O_TRUNC | FUSE_BIG_WRITES |
+                    FUSE_AUTO_INVAL_DATA | FUSE_PARALLEL_DIROPS |
+                    FUSE_MAX_PAGES | FUSE_CACHE_SYMLINKS;
+    if (!g->exec) {
+        if (FOPT.wb)
+            want |= FUSE_WRITEBACK_CACHE;
+        if (FOPT.rdplus)
+            want |= FUSE_DO_READDIRPLUS;
+        if (FOPT.rdplus && !FOPT.rdplus_always)
+            want |= FUSE_READDIRPLUS_AUTO;
+    }
+    o.flags = want & v[3];
     o.max_background = 64;
     o.congestion_threshold = 48;
     o.max_write = MAX_WRITE;
@@ -1116,6 +1165,22 @@ static int op_link(gate *g, const struct fuse_in_header *h,
     return r;
 }
 
+/* With the writeback cache the kernel reads pages back to fill them and
+ * keeps appends itself: write-only opens become read-write (as asked when
+ * that is refused) and O_APPEND goes (libfuse's passthrough does both). */
+static int wb_open(const char *p, int fl, mode_t mode)
+{
+    if (!FOPT.wb)
+        return open(p, fl, mode);
+    int w = fl & ~O_APPEND;
+    if ((w & O_ACCMODE) == O_WRONLY) {
+        int fd = open(p, (w & ~O_ACCMODE) | O_RDWR, mode);
+        if (fd >= 0 || errno != EACCES)
+            return fd;
+    }
+    return open(p, w, mode);
+}
+
 static int op_open(gate *g, const struct fuse_in_header *h,
                    const unsigned char *b, size_t n)
 {
@@ -1135,9 +1200,9 @@ static int op_open(gate *g, const struct fuse_in_header *h,
     int r = wr ? need_write(g, p) : need_read(g, p);
     if (r)
         return r;
-    int fd = open(p, (int)(flags & ~(uint32_t)(O_CREAT | O_EXCL | O_NOCTTY |
-                                              O_DIRECT | FMODE_EXEC)) |
-                  O_CLOEXEC);
+    int ofl = (int)(flags & ~(uint32_t)(O_CREAT | O_EXCL | O_NOCTTY |
+                                       O_DIRECT | FMODE_EXEC)) | O_CLOEXEC;
+    int fd = wb_open(p, ofl, 0);
     if (fd < 0)
         return OSERR;
     if ((flags & FMODE_EXEC) &&
@@ -1174,8 +1239,8 @@ static int op_create(gate *g, const struct fuse_in_header *h,
         free(p);
         return r;
     }
-    int fd = open(p, (int)(in.flags & ~(uint32_t)(O_NOCTTY | O_DIRECT)) |
-                  O_CREAT | O_CLOEXEC, in.mode & 07777);
+    int fd = wb_open(p, (int)(in.flags & ~(uint32_t)(O_NOCTTY | O_DIRECT)) |
+                     O_CREAT | O_CLOEXEC, in.mode & 07777);
     struct stat st;
     if (fd < 0 || fstat(fd, &st) != 0) {
         r = OSERR;
@@ -1377,7 +1442,59 @@ static int op_opendir(gate *g, const struct fuse_in_header *h,
     struct fuse_open_out o;
     memset(&o, 0, sizeof o);
     o.fh = fh;
+    if (FOPT.cachedir)
+        o.open_flags = FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE;
     reply(g, h->unique, &o, sizeof o);
+    return 0;
+}
+
+/* READDIRPLUS: each entry with its attributes, counted as a lookup the
+ * way op_lookup's are (the kernel links every entry it gets, even past a
+ * full user buffer); dot entries go without (nodeid 0). */
+static int op_readdirplus(gate *g, const struct fuse_in_header *h,
+                          const unsigned char *b, size_t n)
+{
+    uint64_t fh, off;
+    uint32_t size;
+    if (io_in(b, n, &fh, &off, &size))
+        return EIO;
+    pthread_mutex_lock(&g->lock);
+    dlist *dl = um_get(&g->dirs, fh, 0);
+    pthread_mutex_unlock(&g->lock);
+    if (!dl)
+        return EBADF;
+    PATH(d, h->nodeid);
+    size_t cap = size > MAX_WRITE ? MAX_WRITE : size, used = 0;
+    for (uint64_t i = off; i < dl->n; i++) {
+        const dent *e = &dl->v[i];
+        size_t nl = strlen(e->name);
+        size_t rl = FUSE_DIRENTPLUS_SIZE_N(nl);
+        if (used + rl > cap)
+            break;
+        struct fuse_direntplus *dp =
+            (struct fuse_direntplus *)(void *)(T->obuf + used);
+        memset(&dp->entry_out, 0, sizeof dp->entry_out);
+        uint64_t ino = e->ino;
+        uint32_t type = e->type;
+        if (strcmp(e->name, ".") && strcmp(e->name, "..")) {
+            char *p = child_path(d, e->name);
+            struct stat st;
+            if (lstat(p, &st) == 0) {
+                entry_of(g, p, &st, &dp->entry_out);
+                ino = st.st_ino;
+                type = IFTODT(st.st_mode);
+            }
+            free(p);
+        }
+        dp->dirent.ino = ino;
+        dp->dirent.off = i + 1;
+        dp->dirent.namelen = (uint32_t)nl;
+        dp->dirent.type = type;
+        memcpy(dp->dirent.name, e->name, nl);
+        memset(dp->dirent.name + nl, 0, rl - FUSE_NAME_OFFSET_DIRENTPLUS - nl);
+        used += rl;
+    }
+    reply(g, h->unique, T->obuf, used);
     return 0;
 }
 
@@ -1469,6 +1586,7 @@ static opfn op_of(uint32_t op)
     case FUSE_FSYNC: return op_fsync;
     case FUSE_OPENDIR: return op_opendir;
     case FUSE_READDIR: return op_readdir;
+    case FUSE_READDIRPLUS: return op_readdirplus;
     case FUSE_RELEASEDIR: return op_releasedir;
     case FUSE_FSYNCDIR: return op_ok;
     case FUSE_INTERRUPT: return op_interrupt;
@@ -1740,6 +1858,59 @@ static void on_wake(int sig)
     (void)sig;
 }
 
+static long ns_since(const struct timespec *t0)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (t.tv_sec - t0->tv_sec) * 1000000000L + (t.tv_nsec - t0->tv_nsec);
+}
+
+/* Right after a call, poll for the next one before blocking: a reader
+ * asleep in read() lets its core drop into a deep idle state, and waking
+ * it costs every call of a burst that state's exit latency (~170 us per
+ * call with C6 against ~9 us awake).  Only a burst turns spinning on, and
+ * it ends by itself: the window (at most FOPT.spin_us) goes back to the
+ * full length when the next call came within it and halves, down to 1/16,
+ * when it came later, and at most FOPT.spin_cap readers spin at once. */
+static void spin_wait(worker *w)
+{
+    server *s = w->g->srv;
+    long max = FOPT.spin_us * 1000L;
+    if (w->spin_win <= 0)
+        w->spin_win = max;
+    if (__atomic_add_fetch(&s->spinners, 1, __ATOMIC_ACQ_REL) >
+        FOPT.spin_cap) {
+        __atomic_sub_fetch(&s->spinners, 1, __ATOMIC_ACQ_REL);
+        return;
+    }
+    struct pollfd pf = { .fd = w->fd, .events = POLLIN };
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    long spent;
+    int hit;
+    for (;;) {
+        hit = poll(&pf, 1, 0) != 0;
+        spent = ns_since(&t0);
+        if (hit || spent >= w->spin_win)
+            break;
+    }
+    __atomic_sub_fetch(&s->spinners, 1, __ATOMIC_ACQ_REL);
+    __atomic_fetch_add(&s->spin_ns, spent, __ATOMIC_RELAXED);
+    __atomic_fetch_add(hit ? &s->spin_hit : &s->spin_miss, 1,
+                       __ATOMIC_RELAXED);
+}
+
+/* The gap between a call's end and the next call's arrival sets the next
+ * window (see spin_wait). */
+static void spin_adapt(worker *w, const struct timespec *end)
+{
+    long max = FOPT.spin_us * 1000L;
+    if (ns_since(end) <= max)
+        w->spin_win = max;
+    else if (w->spin_win / 2 >= max / 16)
+        w->spin_win /= 2;
+}
+
 /* A reader: one call at a time from its fd, until the mount goes away
  * (ENODEV) or shut_gate stops it. */
 static void *worker_main(void *arg)
@@ -1751,8 +1922,15 @@ static void *worker_main(void *arg)
     sigemptyset(&ss);
     sigaddset(&ss, WAKE_SIG);
     pthread_sigmask(SIG_UNBLOCK, &ss, NULL);
+    int busy = 0;
+    struct timespec end;
     while (!__atomic_load_n(&g->stop, __ATOMIC_ACQUIRE)) {
+        if (busy && FOPT.spin_us > 0)
+            spin_wait(w);
         ssize_t n = read(w->fd, T->buf, BUFSZ);
+        if (busy && FOPT.spin_us > 0 && n > 0)
+            spin_adapt(w, &end);
+        busy = 0;
         if (n < 0) {
             int e = errno;
             if (e == EINTR || e == ENOENT || e == EAGAIN)
@@ -1769,6 +1947,9 @@ static void *worker_main(void *arg)
         memcpy(&h, T->buf, sizeof h);
         __atomic_fetch_add(&g->srv->ops, 1, __ATOMIC_RELAXED);
         handle(g, &h, T->buf + sizeof h, (size_t)n - sizeof h);
+        busy = 1;
+        if (FOPT.spin_us > 0)
+            clock_gettime(CLOCK_MONOTONIC, &end);
     }
     __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g->exited, 1, __ATOMIC_ACQ_REL);
@@ -3179,6 +3360,7 @@ static r1run *r1_start(fbx_opts *opts, broker *b, int ctl, const char *mask,
     s->extra = extra;
     const char *nfe = getenv("LVSB_NO_FMODE_EXEC");
     s->no_fmode_exec = nfe && *nfe;
+    fopt_parse();
     s->probe_active = 1;
     pthread_mutex_init(&s->plock, NULL);
     s->ans_r = ap[0];
@@ -3235,8 +3417,10 @@ static int r1_end(r1run *r, int code)
     }
     pthread_join(r->th, NULL);
     if (s->started && r->opts->verbose)
-        flog("ops %ld, questions %ld, lost %ld, eintr %ld, outsiders %d",
-             s->ops, s->questions, s->lost, s->eintr, s->outsiders);
+        flog("ops %ld, questions %ld, lost %ld, eintr %ld, outsiders %d, "
+             "spin hit %ld miss %ld %.1f ms",
+             s->ops, s->questions, s->lost, s->eintr, s->outsiders,
+             s->spin_hit, s->spin_miss, s->spin_ns / 1e6);
     /* Late answers (broker_close settles what is still open) go nowhere;
      * the server and its pipe stay for them. */
     pthread_mutex_lock(&s->alock);
