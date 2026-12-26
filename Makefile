@@ -6,7 +6,8 @@
 #                   src/c/README.md)
 #   make test       the Python suite against both implementations, then
 #                   tests/c/cmp.sh (C and Python must behave alike) and
-#                   tests/c/session.sh (C sessions)
+#                   tests/c/session.sh (C sessions) and
+#                   tests/c/background.sh (background jobs of one-shot runs)
 #   make clean      remove build/
 # The Python package needs no build step; pip install . builds the wheel.
 CC ?= cc
@@ -46,6 +47,7 @@ test: $(B)/fusebox
 	    $(PYTHON) -m pytest -q tests/python
 	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/cmp.sh
 	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/session.sh
+	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/background.sh
 
 clean:
 	rm -rf $(B)

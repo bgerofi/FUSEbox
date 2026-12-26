@@ -181,6 +181,7 @@ pid_t sc_start(fbx_opts *o, broker *b, void (*prep)(void *), void *arg,
 int sc_addfd_send(int lfd);
 int sc_own_ttys(dev_t *out, int max);
 int sc_finish(fbx_opts *o, pid_t pid, double t0, const char *rung);
+void sc_front(void);
 int sc_run(fbx_opts *o, broker *b);
 
 static inline int s32(uint64_t v) { return (int)(int32_t)(uint32_t)v; }

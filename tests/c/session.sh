@@ -28,7 +28,7 @@ unset FUSEBOX_SESSION
 mkdir -p "$HOME" "$T/a" "$T/b" "$T/c" "$T/d"
 echo hi > "$T/c/r"
 cleanup() {
-    for s in t1 t2; do "$F" session stop --session $s >/dev/null 2>&1; done
+    for s in t1 t2 t3; do "$F" session stop --session $s >/dev/null 2>&1; done
     rm -rf "$T"
 }
 trap cleanup EXIT
@@ -105,6 +105,27 @@ out=$(X --session t1 -- env FUSEBOX_SESSION_DIR=/proc/$DP/root$D \
 [ "$out" != ESCAPED ] && ok "the daemon refuses its own sandbox via /proc" ||
     bad "the daemon refuses its own sandbox via /proc"
 
+echo "== background jobs"
+s=$(date +%s)
+out=$(X --session t1 -- sh -c 'sleep 3006 >/dev/null 2>&1 & echo started; exit 5')
+rc=$?
+e=$(date +%s)
+is "a call with a background job ends with its command" "$out $rc" "started 5"
+[ $((e - s)) -lt 5 ] && ok "and does not wait for the job" ||
+    bad "and does not wait for the job: $((e - s)) s"
+is "the job goes on in the session" "$(pgrep -u "$(id -u)" -fc 'sleep 3006$')" 1
+X --session t1 -- sh -c '(sleep 1; echo late > late) >/dev/null 2>&1 &'
+sleep 2
+is "the session serves the job after its call ended" "$(cat "$T/a/late" 2>&1)" late
+id=$(FUSEBOX_WAIT=all timeout 30 "$F" session start --id t3 --ask deny --write "$T/a")
+s=$(date +%s)
+X --session t3 -- sh -c 'sleep 2 >/dev/null 2>&1 & exit 4'
+rc=$?
+e=$(date +%s)
+is "FUSEBOX_WAIT=all at start: the call gives its command's status" $rc 4
+[ $((e - s)) -ge 2 ] && ok "and waits for the job" || bad "and waits for the job: $((e - s)) s"
+"$F" session stop --session t3 >/dev/null 2>&1
+
 echo "== signals"
 "$F" session exec --session t1 -- sleep 30 & P=$!
 sleep 1; kill -INT $P; wait $P
@@ -141,7 +162,7 @@ X --session t1 -- true
 is "so does the next call" $? 126
 sleep 1
 is "the watchdog kills what ran in the sandbox" \
-    "$(pgrep -u "$(id -u)" -fc 'sleep 300[123]$')" 0
+    "$(pgrep -u "$(id -u)" -fc 'sleep 300[1236]$')" 0
 kill -0 "$Z1" 2>/dev/null && bad "and the zygote" || ok "and the zygote"
 grep -q "the daemon is gone: killed" "$D/t1.log" && ok "the watchdog logs it" ||
     bad "the watchdog logs it"

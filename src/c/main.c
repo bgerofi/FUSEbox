@@ -250,6 +250,7 @@ void fbx_parse_exec(fbx_opts *o, int argc, char **argv, const char *p,
  * (auto: the probe's strongest), builds the broker, dispatches. */
 int run_exec_opts(fbx_opts *o)
 {
+    sc_front();
     const char *rung = o->rung;
     if (strcmp(rung, "auto") == 0) {
         probe_info pi;

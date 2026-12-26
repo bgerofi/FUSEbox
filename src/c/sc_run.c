@@ -382,21 +382,91 @@ pid_t sc_start(fbx_opts *o, broker *b, void (*prep)(void *), void *arg,
     return pid;
 }
 
-/* Waits for every process left in the tree (the supervisor is their
- * subreaper) and returns the command's own wait status. */
-static int reap(pid_t pid)
+/* ---- returning when the command does ----
+ *
+ * A shell returns when its command exits, while what the command started
+ * in the background (a server, nohup make &) goes on.  So does a run: a
+ * front process, the caller's child, exits with the command's status as
+ * soon as the command itself exits; the supervisor, its child, stays to
+ * sandbox what is left and ends with it.  FUSEBOX_WAIT=all waits for the
+ * whole tree instead. */
+
+static int front_fd = -1;     /* supervisor: the status pipe to the front */
+static pid_t front_back;      /* front: the supervisor */
+
+static void front_fwd(int sig)
 {
-    int status = 0, st;
-    for (;;) {
-        pid_t p = waitpid(-1, &st, 0);
-        if (p < 0) {
-            if (errno == EINTR)
-                continue;
-            return status;
-        }
-        if (p == pid)
-            status = st;
+    kill(front_back, sig);
+}
+
+/* Called before anything starts (no thread yet): returns in the
+ * supervisor; the front never returns. */
+void sc_front(void)
+{
+    const char *w = getenv("FUSEBOX_WAIT");
+    if (w && !strcmp(w, "all"))
+        return;
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) != 0)
+        return;
+    fflush(NULL);
+    pid_t front = getpid();
+    pid_t back = fork();
+    if (back < 0) {
+        close(p[0]);
+        close(p[1]);
+        return;
     }
+    if (back == 0) {
+        close(p[0]);
+        front_fd = p[1];
+        /* until the command exits, killing the front kills us, as killing
+         * the caller's child did before */
+        prctl(PR_SET_PDEATHSIG, (long)SIGKILL, 0L, 0L, 0L);
+        if (getppid() != front)
+            _exit(137);
+        return;
+    }
+    close(p[1]);
+    front_back = back;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = front_fwd;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    sigaction(SIGQUIT, &sa, NULL);
+    signal(SIGINT, SIG_IGN);     /* as the supervisor: the command gets it */
+    unsigned char c;
+    ssize_t r;
+    while ((r = read(p[0], &c, 1)) < 0 && errno == EINTR)
+        ;
+    if (r == 1)
+        _exit(c);
+    int st = 0;
+    while (waitpid(back, &st, 0) < 0 && errno == EINTR)
+        ;
+    _exit(WIFSIGNALED(st) ? 128 + WTERMSIG(st) : WEXITSTATUS(st));
+}
+
+/* Hands the code to the front and lets go of the caller's stdio, so the
+ * caller sees EOF once the command's own processes close it. */
+static void release_front(int code)
+{
+    fflush(NULL);
+    prctl(PR_SET_PDEATHSIG, 0L, 0L, 0L, 0L);
+    unsigned char c = (unsigned char)code;
+    if (write(front_fd, &c, 1) < 0) {
+        /* the front is gone: nobody waits for the code */
+    }
+    close(front_fd);
+    front_fd = -1;
+    int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (nul < 0)
+        return;
+    for (int i = 0; i < 3; i++)
+        dup2(nul, i);
+    close(nul);
 }
 
 /* Counters summed over the workers at one moment: per-call stats in a
@@ -563,18 +633,40 @@ static void report(double wall, const char *out, const char *rung)
 }
 
 
-/* Waits for the tree to end, reports, and turns the command's status
- * into ours (128+signal for a signal, as a shell does). */
-int sc_finish(fbx_opts *o, pid_t pid, double t0, const char *rung)
+static int finish_code(fbx_opts *o, int st, double t0, const char *rung)
 {
-    umask(0);
-    int st = reap(pid);
     double wall = now_wall() - t0;
     if (o->verbose || o->stats)
         report(wall, o->stats_file, rung);
     if (WIFSIGNALED(st))
         return 128 + WTERMSIG(st);
     return WEXITSTATUS(st);
+}
+
+/* Waits for every process left in the tree (the supervisor is their
+ * subreaper), reports, and turns the command's status into ours
+ * (128+signal for a signal, as a shell does).  With a front, the report
+ * and the code go out as soon as the command itself exits. */
+int sc_finish(fbx_opts *o, pid_t pid, double t0, const char *rung)
+{
+    umask(0);
+    int status = 0, st, code = -1;
+    for (;;) {
+        pid_t p = waitpid(-1, &st, 0);
+        if (p < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (p != pid)
+            continue;
+        status = st;
+        if (front_fd >= 0) {
+            code = finish_code(o, status, t0, rung);
+            release_front(code);
+        }
+    }
+    return code >= 0 ? code : finish_code(o, status, t0, rung);
 }
 
 int sc_run(fbx_opts *o, broker *b)

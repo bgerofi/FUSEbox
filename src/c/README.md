@@ -151,8 +151,11 @@ call's stats, `stop --stats F` the session's.  Answers and fresh_since
 hold for the whole session; calls in one session and sessions run in
 parallel.
 
-A call ends when its whole process tree has, so background processes do
-not outlive it yet.  Each session is a daemon with a socket and a log,
+A call ends when its command exits, as in a shell: what the command
+started in the background goes on in the session, and FUSEBOX_WAIT=all at
+start makes every call wait for its whole tree instead.  exec likewise
+returns at its command's exit, its supervisor staying to sandbox what is
+left.  Each session is a daemon with a socket and a log,
 DIR/ID.sock and DIR/ID.log, where DIR is $FUSEBOX_SESSION_DIR or
 /tmp/fusebox-UID.  The daemon answers only its own uid and never a
 process of its sandbox, in which DIR is masked.  Should the daemon die,
@@ -164,6 +167,7 @@ Testing
 
     sh tests/c/cmp.sh    # FBX_C=build/fusebox-x86_64: the static build
     sh tests/c/session.sh
+    sh tests/c/background.sh
     python3 tests/c/ptycmp.py
 
 cmp.sh runs seventeen cases in each rung of $RUNGS (exit status, death by
@@ -179,12 +183,14 @@ rung leaves /tmp native.  ptycmp.py drives the terminal side through a
 pty in eleven scenarios: each prompter against each exec in both rungs
 (questions, y, n, Ctrl-C), the prompter's peer check, run's inner pty
 (window size and resize, keys, answers) and its /dev/tty and no-terminal
-cases.  session.sh checks sessions in 35 cases (exit codes and stdio,
+cases.  session.sh checks sessions in 41 cases (exit codes and stdio,
 gates and write rules added by exec, a --write beating an earlier denial,
 stats, parallel calls and sessions, the masked socket and the daemon's
-peer check, signals, nothing left after stop or after the daemon is
-killed); it runs with HOME in its scratch tree, so the rest of the tree
-is outside every gate.
+peer check, background jobs, signals, nothing left after stop or after
+the daemon is killed); it runs with HOME in its scratch tree, so the rest
+of the tree is outside every gate.  background.sh checks in ten cases
+that exec returns at its command's exit while a background job goes on,
+still sandboxed, and the old wait under FUSEBOX_WAIT=all.
 
 Results on the development host (RHEL 9, kernel 5.14, no Landlock): all
 109 cmp.sh cases agree with RUNGS="seccomp fuse landlock" (landlock

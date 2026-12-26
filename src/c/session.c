@@ -351,8 +351,10 @@ static int sock_connect(const char *path)
 static const int FWD_SIGS[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE, 0};
 
 /* One call: the leader (own process group, subreaper of the command's
- * tree) reports its pid, runs the command, waits for every process of the
- * tree and reports the command's wait status on fds[3]. */
+ * tree) reports its pid, runs the command, reports the command's wait
+ * status on fds[3] as soon as the command exits, and stays until every
+ * process of the tree is gone (fds[3] closes then): the daemon ends the
+ * call at the status, or at the close with FUSEBOX_WAIT=all. */
 static _Noreturn void leader(const char *p, size_t n, const int *fds)
 {
     int st = fds[3];
@@ -390,7 +392,7 @@ static _Noreturn void leader(const char *p, size_t n, const int *fds)
     for (int i = 0; i < 3; i++)
         close(fds[i]);
     close(0);
-    int status = 126 << 8, w;
+    int status = 126 << 8, w, told = 0;
     for (;;) {
         pid_t x = waitpid(-1, &w, 0);
         if (x < 0) {
@@ -398,10 +400,14 @@ static _Noreturn void leader(const char *p, size_t n, const int *fds)
                 continue;
             break;
         }
-        if (x == c)
+        if (x == c) {
             status = w;
+            dprintf(st, "x %d\n", status);
+            told = 1;
+        }
     }
-    dprintf(st, "x %d\n", status);
+    if (!told)
+        dprintf(st, "x %d\n", status);
     _exit(0);
 }
 
@@ -458,7 +464,8 @@ static struct {
     double t0;
     long ncalls;
     client *cl;
-} S = {NULL, NULL, NULL, NULL, NULL, -1, -1, 0, 0, 0, NULL};
+    int wait_all;                /* FUSEBOX_WAIT=all: a call ends with its tree */
+} S = {NULL, NULL, NULL, NULL, NULL, -1, -1, 0, 0, 0, NULL, 0};
 
 static void slog(const char *fmt, ...) FBX_ATTR_FMT(1, 2);
 static void slog(const char *fmt, ...)
@@ -659,6 +666,11 @@ static void read_status(client *c)
             signal_call(c, s);
         }
     }
+    /* The call ends with its command, as a shell's does; what the command
+     * left in the background goes on in the session. */
+    const char *x = !strncmp(o, "x ", 2) ? o : strstr(o, "\nx ");
+    if (!S.wait_all && x && strchr(x + 1, '\n'))
+        finish_call(c);
 }
 
 static _Noreturn void shutdown_session(client *who)
@@ -974,6 +986,8 @@ static int daemon_main(fbx_opts *o, const char *dir, const char *logp,
     }
     S.ctl = cs[0];
     S.t0 = now_wall();
+    const char *wv = getenv("FUSEBOX_WAIT");
+    S.wait_all = wv && !strcmp(wv, "all");
     if (wd >= 0) {
         char path[64], l[128];
         snprintf(path, sizeof path, "/proc/%d/ns/user",
