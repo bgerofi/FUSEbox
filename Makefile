@@ -8,6 +8,7 @@
 #                   tests/c/cmp.sh (C and Python must behave alike) and
 #                   tests/c/session.sh (C sessions) and
 #                   tests/c/background.sh (background jobs of one-shot runs)
+#                   and tests/c/rootrw.sh (FUSEBOX_FUSE=rootrw)
 #                   and tests/c/idmap.sh (users in a root-run view; root
 #                   only, skipped otherwise)
 #   make clean      remove build/
@@ -50,6 +51,7 @@ test: $(B)/fusebox
 	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/cmp.sh
 	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/session.sh
 	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/background.sh
+	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/rootrw.sh
 	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/idmap.sh
 
 clean:

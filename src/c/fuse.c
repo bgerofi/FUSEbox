@@ -44,13 +44,15 @@
 
 /* Experimental kernel-cache options for measuring (FUSEBOX_FUSE, a comma
  * list: wb, rdplus, rdplus_always, cachedir, ttl=S, spin=US, spincap=N), read
- * once per run; none is on unless asked. */
+ * once per run; none is on unless asked.  rootrw, for running tasks that
+ * create entries in / (not a policy: those writes are not gated), leaves
+ * the root mount writable in the view. */
 static struct {
-    int wb, rdplus, rdplus_always, cachedir;
+    int wb, rdplus, rdplus_always, cachedir, rootrw;
     uint64_t ttl;
     long spin_us;
     int spin_cap;
-} FOPT = { 0, 0, 0, 0, 1, 0, 2 };
+} FOPT = { 0, 0, 0, 0, 0, 1, 0, 2 };
 
 static void fopt_parse(void)
 {
@@ -67,6 +69,8 @@ static void fopt_parse(void)
             FOPT.rdplus = FOPT.rdplus_always = 1;
         else if (!strcmp(t, "cachedir"))
             FOPT.cachedir = 1;
+        else if (!strcmp(t, "rootrw"))
+            FOPT.rootrw = 1;
         else if (!strncmp(t, "ttl=", 4))
             FOPT.ttl = strtoull(t + 4, NULL, 10);
         else if (!strncmp(t, "spin=", 5))
@@ -3042,6 +3046,17 @@ static int read_only_view(const char *a0)
     return remount_read_only(a0);
 }
 
+/* FUSEBOX_FUSE=rootrw: the root mount alone made writable again, every
+ * other mount (gates, binds, /proc) left as the view made it. */
+static void root_writable(view *o)
+{
+    struct fbx_mattr a = {0, MOUNT_ATTR_RDONLY, 0, 0};
+    if (syscall(SYS_mount_setattr, AT_FDCWD, "/", 0, &a, sizeof a) != 0)
+        flog("rootrw: cannot make / writable: %s", strerror(errno));
+    else if (!o->quiet)
+        flog("rootrw: / is writable, ungated");
+}
+
 static void shadow_ssh(view *o)
 {
     const char *a0 = o->argv0;
@@ -3269,6 +3284,9 @@ static void build_view(view *o, int sock)
         int n = read_only_view(a0);
         if (n && !o->quiet)
             flog("no mount_setattr: %d mounts made read-only one by one", n);
+        fopt_parse();
+        if (FOPT.rootrw)
+            root_writable(o);
         shadow_ssh(o);
     }
     for (size_t i = 0; i < o->fuse.n; i++) {

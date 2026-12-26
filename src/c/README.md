@@ -124,7 +124,9 @@ on each miss, down to a sixteenth, and at most spincap=N workers spin at
 once, default 2); rdplus and rdplus_always use READDIRPLUS, cachedir keeps
 directory listings cached, ttl=S sets the entry and attribute cache time
 (default 1 s), and wb turns on the kernel's writeback cache, which goes
-stale when files change outside the sandbox.
+stale when files change outside the sandbox.  rootrw leaves the root mount
+writable and ungated, only to let a measured task create entries in /
+(git-multibranch's /git, tesseract's /stdout.txt); it is not a policy.
 
 Run by root (as in a container), the fuse rung's view maps every user and
 group id as itself, written by a helper forked before the namespace is
@@ -181,6 +183,7 @@ Testing
     sh tests/c/cmp.sh    # FBX_C=build/fusebox-x86_64: the static build
     sh tests/c/session.sh
     sh tests/c/background.sh
+    sh tests/c/rootrw.sh
     sh tests/c/idmap.sh  # as root
     python3 tests/c/ptycmp.py
 
