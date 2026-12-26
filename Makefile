@@ -8,6 +8,8 @@
 #                   tests/c/cmp.sh (C and Python must behave alike) and
 #                   tests/c/session.sh (C sessions) and
 #                   tests/c/background.sh (background jobs of one-shot runs)
+#                   and tests/c/idmap.sh (users in a root-run view; root
+#                   only, skipped otherwise)
 #   make clean      remove build/
 # The Python package needs no build step; pip install . builds the wheel.
 CC ?= cc
@@ -48,6 +50,7 @@ test: $(B)/fusebox
 	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/cmp.sh
 	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/session.sh
 	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/background.sh
+	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/idmap.sh
 
 clean:
 	rm -rf $(B)

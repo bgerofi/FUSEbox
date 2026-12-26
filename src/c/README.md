@@ -126,6 +126,19 @@ directory listings cached, ttl=S sets the entry and attribute cache time
 (default 1 s), and wb turns on the kernel's writeback cache, which goes
 stale when files change outside the sandbox.
 
+Run by root (as in a container), the fuse rung's view maps every user and
+group id as itself, written by a helper forked before the namespace is
+made, so root in it can give files to other users and become them
+(useradd, chown, sshd, su); a request from another user than the server's
+is served on its thread with that user's file identity and groups, the
+kernel checking permissions and owning new files as it would without the
+sandbox.  Requests from the server's own user, all of them otherwise,
+cost one compare.  A copy of the host's map is one id short (the unused
+4294967294), so the view still reads as a user namespace to software that
+tells one by its map: pam_loginuid then ignores the read-only
+/proc/self/loginuid, as in any container, and sshd sessions open.
+FUSEBOX_IDMAP=one keeps the single id, as does a failed map.
+
 Sessions
 --------
 
@@ -168,6 +181,7 @@ Testing
     sh tests/c/cmp.sh    # FBX_C=build/fusebox-x86_64: the static build
     sh tests/c/session.sh
     sh tests/c/background.sh
+    sh tests/c/idmap.sh  # as root
     python3 tests/c/ptycmp.py
 
 cmp.sh runs seventeen cases in each rung of $RUNGS (exit status, death by
@@ -190,7 +204,10 @@ peer check, background jobs, signals, nothing left after stop or after
 the daemon is killed); it runs with HOME in its scratch tree, so the rest
 of the tree is outside every gate.  background.sh checks in ten cases
 that exec returns at its command's exit while a background job goes on,
-still sandboxed, and the old wait under FUSEBOX_WAIT=all.
+still sandboxed, and the old wait under FUSEBOX_WAIT=all.  idmap.sh, run
+as root (skipped otherwise), checks in 18 cases that other users keep
+their ids, owners and permission checks in a root-run view (useradd,
+chown, a user's own files, sticky dirs) and FUSEBOX_IDMAP=one.
 
 Results on the development host (RHEL 9, kernel 5.14, no Landlock): all
 109 cmp.sh cases agree with RUNGS="seccomp fuse landlock" (landlock

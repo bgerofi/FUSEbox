@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/fsuid.h>
 #include <sys/mount.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -326,6 +327,7 @@ typedef struct ctx {
 } ctx;
 
 static __thread ctx *T;
+static __thread int AS_CALLER;  /* the request runs as its caller (as_caller) */
 
 typedef struct worker {
     pthread_t th;
@@ -1000,7 +1002,8 @@ static int op_access(gate *g, const struct fuse_in_header *h,
         return 0;
     }
     PATH(p, h->nodeid);
-    if (access(p, (int)(mask & 7)) != 0)
+    if ((AS_CALLER ? faccessat(AT_FDCWD, p, (int)(mask & 7), AT_EACCESS)
+                   : access(p, (int)(mask & 7))) != 0)
         return EACCES;
     reply(g, h->unique, NULL, 0);
     return 0;
@@ -1767,6 +1770,90 @@ static int insider(server *s, uint32_t pid)
     return st.st_dev == dev && st.st_ino == ino;
 }
 
+/* The server's own file identity and groups, which a request from another
+ * user leaves while it is served (as_caller). */
+static struct {
+    uid_t uid;
+    gid_t gid;
+    int root, ng;
+    gid_t *groups;
+} CRED;
+
+static void cred_init(void)
+{
+    CRED.uid = geteuid();
+    CRED.gid = getegid();
+    CRED.root = CRED.uid == 0;
+    int n = getgroups(0, NULL);
+    if (n > 0) {
+        CRED.groups = xcalloc((size_t)n, sizeof *CRED.groups);
+        n = getgroups(n, CRED.groups);
+    }
+    CRED.ng = n > 0 ? n : 0;
+}
+
+/* The supplementary groups of thread pid, from its status: none when that
+ * cannot be read. */
+static int caller_groups(uint32_t pid, gid_t *gs, int max)
+{
+    char p[48], buf[8192];
+    snprintf(p, sizeof p, "/proc/%u/status", pid);
+    int fd = (int32_t)pid > 0 ? open(p, O_RDONLY | O_CLOEXEC) : -1;
+    if (fd < 0)
+        return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    buf[n] = 0;
+    char *g = strstr(buf, "\nGroups:");
+    int k = 0;
+    for (g = g ? g + 8 : NULL; g && k < max; k++) {
+        char *e;
+        unsigned long v = strtoul(g, &e, 10);
+        if (e == g)
+            break;
+        gs[k] = (gid_t)v;
+        g = e;
+    }
+    return k;
+}
+
+static void as_server(void)
+{
+    setfsuid(CRED.uid);
+    setfsgid(CRED.gid);
+    syscall(SYS_setgroups, (size_t)CRED.ng, CRED.groups);
+}
+
+/* A request from another user than the server's is served with that
+ * user's file identity and groups, on this thread only (setfsuid and the
+ * raw setgroups call are per thread): the kernel then checks permissions
+ * and owns new files as it does for the caller.  Requests from the
+ * server's own user, all of them unless the view maps other users
+ * (view_ids), cost a compare.  Ops on an open file keep the identity it
+ * was opened with, and the exec-only gate reads programs its caller may
+ * only run.  1: switched, 0: not needed, -1: failed. */
+static int as_caller(const gate *g, const struct fuse_in_header *h)
+{
+    if ((h->uid == CRED.uid && h->gid == CRED.gid) || !CRED.root ||
+        g->exec || (no_caller_check(h->opcode) &&
+                    h->opcode != FUSE_READDIRPLUS))
+        return 0;
+    gid_t gs[256];
+    int ng = caller_groups(h->pid, gs, 256);
+    if (syscall(SYS_setgroups, (size_t)ng, gs) != 0)
+        return -1;
+    setfsgid(h->gid);
+    setfsuid(h->uid);
+    if ((uid_t)setfsuid((uid_t)-1) != h->uid ||
+        (gid_t)setfsgid((gid_t)-1) != h->gid) {
+        as_server();
+        return -1;
+    }
+    return 1;
+}
+
 static void handle(gate *g, const struct fuse_in_header *h,
                    const unsigned char *b, size_t n)
 {
@@ -1784,11 +1871,21 @@ static void handle(gate *g, const struct fuse_in_header *h,
         gate_err(g, h->unique, ENOSYS);
         return;
     }
+    int as = as_caller(g, h);
+    if (as < 0) {
+        gate_err(g, h->unique, EACCES);
+        return;
+    }
     T->h = h;
     T->b = b;
     T->n = n;
+    AS_CALLER = as;
     errno = 0;
     int r = fn(g, h, b, n);
+    if (as) {
+        AS_CALLER = 0;
+        as_server();
+    }
     if (r > 0)
         gate_err(g, h->unique, r);
 }
@@ -2526,8 +2623,10 @@ static void r1_view(fbx_opts *opts, view *o)
     sv_push(&want, HOME);
     if (getcwd(cwd, sizeof cwd))
         sv_pushn(&want, canon(cwd));
-    for (size_t i = 0; i < opts->write.n; i++)
-        sv_pushn(&want, canon(opts->write.v[i]));
+    for (size_t i = 0; i < opts->write.n; i++) {
+        char *w = canon(opts->write.v[i]);
+        sv_pushn(&want, w);
+    }
     for (size_t i = 0; i < opts->gate.n; i++)
         sv_pushn(&want, canon(opts->gate.v[i]));
     for (int k = 0; SYSTEM_WRITE[k]; k++)
@@ -3041,6 +3140,96 @@ static int *exec_gate(view *o, int sock, unsigned uid, unsigned gid)
 /* The new namespaces: the host read-only, the scratch dirs as they are,
  * a FUSE gate over each gated tree (its fd goes to the server), and a
  * private devpts under the descriptor guard. */
+/* /proc/self/NAME (uid_map or gid_map) as an identity map, written for
+ * pid: each id this namespace has stands for itself in pid's.  A copy of
+ * the initial namespace's map ("0 0 4294967295") is one id short, the
+ * unused 4294967294: software that tells a user namespace by its map
+ * (pam_loginuid, which then ignores the read-only /proc/self/loginuid as
+ * in any container; systemd) must still see one. */
+static int copy_map(pid_t pid, const char *name)
+{
+    char p[64], in[4096], out[4096];
+    snprintf(p, sizeof p, "/proc/self/%s", name);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd >= 0 ? read(fd, in, sizeof in - 1) : -1;
+    if (fd >= 0)
+        close(fd);
+    if (n <= 0)
+        return -1;
+    in[n] = 0;
+    size_t o = 0;
+    char *save = NULL;
+    for (char *l = strtok_r(in, "\n", &save); l;
+         l = strtok_r(NULL, "\n", &save)) {
+        unsigned long a, b, c;
+        if (sscanf(l, "%lu %lu %lu", &a, &b, &c) != 3)
+            return -1;
+        if (a == 0 && b == 0 && c == 4294967295UL)
+            c--;
+        o += (size_t)snprintf(out + o, sizeof out - o, "%lu %lu %lu\n",
+                              a, a, c);
+        if (o >= sizeof out)
+            return -1;
+    }
+    snprintf(p, sizeof p, "/proc/%d/%s", (int)pid, name);
+    fd = open(p, O_WRONLY | O_CLOEXEC);
+    int ok = fd >= 0 && write(fd, out, o) == (ssize_t)o;
+    if (fd >= 0)
+        close(fd);
+    return ok ? 0 : -1;
+}
+
+/* Run by root, the view maps every id the outer namespace has, each as
+ * itself, so root in it can give files to other users and become them
+ * (useradd, chown, sshd, su) as in the container.  Only a process outside
+ * the new namespace with CAP_SETUID there may write such a map, as
+ * newuidmap does: a helper forked before unshare, which writes both maps
+ * once poked and exits with how many it wrote.  FUSEBOX_IDMAP=one keeps
+ * the single id. */
+typedef struct { pid_t pid; int poke; } mapper;
+
+static mapper view_ids_start(void)
+{
+    mapper m = {-1, -1};
+    const char *e = getenv("FUSEBOX_IDMAP");
+    int fds[2];
+    if (getuid() != 0 || (e && !strcmp(e, "one")) || pipe2(fds, O_CLOEXEC))
+        return m;
+    pid_t target = getpid();
+    m.pid = fork();
+    if (m.pid == 0) {
+        char c;
+        close(fds[1]);
+        if (read(fds[0], &c, 1) != 1)
+            _exit(0);
+        int k = copy_map(target, "uid_map") == 0;
+        if (k)
+            k += copy_map(target, "gid_map") == 0;
+        _exit(k);
+    }
+    close(fds[0]);
+    if (m.pid < 0)
+        close(fds[1]);
+    else
+        m.poke = fds[1];
+    return m;
+}
+
+/* After unshare: 0 maps written for us, 1 (uid only) or 2. */
+static int view_ids_wait(mapper m)
+{
+    if (m.pid < 0)
+        return 0;
+    int st = 0;
+    ssize_t w = write(m.poke, "x", 1);
+    close(m.poke);
+    while (waitpid(m.pid, &st, 0) < 0 && errno == EINTR)
+        ;
+    if (w != 1 || !WIFEXITED(st) || WEXITSTATUS(st) > 2)
+        return 0;
+    return WEXITSTATUS(st);
+}
+
 static void build_view(view *o, int sock)
 {
     const char *a0 = o->argv0;
@@ -3050,13 +3239,22 @@ static void build_view(view *o, int sock)
     size_t nc = o->natives.n < 16 ? o->natives.n : 16;
     if (!getcwd(cwd, sizeof cwd))
         vfail(a0, "getcwd");
+    mapper mp = view_ids_start();
     if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0)
         vfail(a0, "unshare");
-    snprintf(t, sizeof t, "%u %u 1", uid, uid);
-    write_proc(a0, "uid_map", t);
-    write_proc(a0, "setgroups", "deny");
-    snprintf(t, sizeof t, "%u %u 1", gid, gid);
-    write_proc(a0, "gid_map", t);
+    int mapped = view_ids_wait(mp);
+    if (mp.pid > 0 && mapped < 2)
+        fbx_dbg("full id map: %d of 2 maps written; single id for the rest",
+                mapped);
+    if (mapped < 1) {
+        snprintf(t, sizeof t, "%u %u 1", uid, uid);
+        write_proc(a0, "uid_map", t);
+    }
+    if (mapped < 2) {
+        write_proc(a0, "setgroups", "deny");
+        snprintf(t, sizeof t, "%u %u 1", gid, gid);
+        write_proc(a0, "gid_map", t);
+    }
     if (mount(NULL, "/", NULL, MS_REC | MS_SLAVE, NULL) != 0)
         vfail(a0, "rslave");
     for (size_t i = 0; i < nc; i++) {
@@ -3361,6 +3559,7 @@ static r1run *r1_start(fbx_opts *opts, broker *b, int ctl, const char *mask,
     const char *nfe = getenv("LVSB_NO_FMODE_EXEC");
     s->no_fmode_exec = nfe && *nfe;
     fopt_parse();
+    cred_init();
     s->probe_active = 1;
     pthread_mutex_init(&s->plock, NULL);
     s->ans_r = ap[0];
