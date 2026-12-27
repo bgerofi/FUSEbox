@@ -30,6 +30,8 @@ Usage: python3 bench/kbuild.py --src DIR [--out DIR] [--jobs 8,32,...]
 import argparse
 import json
 import os
+import re
+import shlex
 import shutil
 import socket
 import statistics
@@ -114,15 +116,19 @@ class AutoPrompter(object):
 
 
 class Sampler(object):
-    """CPU seconds per thread of one process, and its most open file
+    """CPU seconds per thread of the sandbox, and its most open file
     descriptors, read from /proc every 0.5 s while it runs (the last half
-    second before exit is lost).  hot counts the samples in which one
+    second before exit is lost).  The sandbox is the launched process and
+    its descendants of the same name, found through a /proc scan every 2 s:
+    the C binary serves FUSE from a forked child, not the process launched.  hot counts the samples in which one
     thread used 90% of a core or more since the last: the share of the
     run that thread was saturated, which its mean share hides (the link
     at the end runs one job)."""
 
     def __init__(self, pid):
         self.pid = pid
+        self.comm = self.stat(pid)[0]
+        self.pids = [pid]
         self.cpu = {}
         self.ut = {}
         self.st = {}
@@ -135,17 +141,48 @@ class Sampler(object):
         self.th = threading.Thread(target=self.loop, daemon=True)
         self.th.start()
 
-    def sample(self):
-        d = "/proc/%d/task" % self.pid
-        now = time.monotonic()
+    @staticmethod
+    def stat(pid):
+        """(comm, ppid) of pid, or (None, None) once it is gone."""
         try:
-            tids = os.listdir(d)
+            with open("/proc/%d/stat" % pid, "rb") as f:
+                v = f.read()
         except OSError:
+            return None, None
+        return (v[v.index(b"(") + 1:v.rindex(b")")],
+                int(v.rpartition(b")")[2].split()[1]))
+
+    def tree(self):
+        kids = {}
+        for e in os.listdir("/proc"):
+            if e.isdigit():
+                comm, ppid = self.stat(int(e))
+                if comm == self.comm:
+                    kids.setdefault(ppid, []).append(int(e))
+        out, todo = [self.pid], [self.pid]
+        while todo:
+            for c in kids.get(todo.pop(), ()):
+                out.append(c)
+                todo.append(c)
+        return out
+
+    def sample(self):
+        now = time.monotonic()
+        if self.n % 4 == 0:
+            self.pids = self.tree()
+        tids = []
+        for pid in self.pids:
+            try:
+                tids += ["/proc/%d/task/%s" % (pid, t)
+                         for t in os.listdir("/proc/%d/task" % pid)]
+            except OSError:
+                pass
+        if not tids:
             return
         cur = {}
         for tid in tids:
             try:
-                with open("%s/%s/stat" % (d, tid), "rb") as f:
+                with open(tid + "/stat", "rb") as f:
                     v = f.read().rpartition(b")")[2].split()
             except OSError:
                 continue
@@ -153,7 +190,7 @@ class Sampler(object):
             self.ut[tid] = int(v[11]) / TICK
             self.st[tid] = int(v[12]) / TICK
             try:
-                with open("%s/%s/status" % (d, tid), "rb") as f:
+                with open(tid + "/status", "rb") as f:
                     self.cs[tid] = sum(int(ln.split()[1]) for ln in f
                                        if b"ctxt_switches:" in ln)
             except (OSError, ValueError, IndexError):
@@ -161,14 +198,16 @@ class Sampler(object):
         if self.t is not None and cur and now > self.t:
             top = max((c - self.cpu.get(tid, 0.0)) / (now - self.t)
                       for tid, c in cur.items())
-            self.n += 1
             self.hot += top >= 0.9
+        self.n += 1
         self.t = now
         self.cpu.update(cur)
-        try:
-            n = len(os.listdir("/proc/%d/fd" % self.pid))
-        except OSError:
-            return
+        n = 0
+        for pid in self.pids:
+            try:
+                n += len(os.listdir("/proc/%d/fd" % pid))
+            except OSError:
+                pass
         self.fds = max(self.fds, n)
 
     def loop(self):
@@ -185,7 +224,22 @@ class Sampler(object):
                 "sandbox_ctxsw": sum(self.cs.values()),
                 "sandbox_threads": len(self.cpu),
                 "peak_fds": self.fds,
-                "saturated": self.hot / self.n if self.n else 0.0}
+                "sandbox_procs": len(self.pids),
+                "saturated": self.hot / (self.n - 1) if self.n > 1 else 0.0}
+
+
+def read_times(path):
+    """Children's user + sys seconds from the build shell's `times`: the
+    build's CPU, which a sandbox's own rusage need not carry back."""
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    if len(lines) < 2:
+        return None
+    v = re.findall(r"(\d+)m([\d.]+)s", lines[1])
+    return sum(60 * int(m) + float(s) for m, s in v) if len(v) == 2 else None
 
 
 def make_argv(a, j):
@@ -200,7 +254,11 @@ def run_once(a, var, j, tmp, prompter):
     sf = os.path.join(tmp, "stats.jsonl")
     if os.path.exists(sf):
         os.unlink(sf)
-    argv = make_argv(a, j)
+    tf = os.path.join(tmp, "times.txt")
+    if os.path.exists(tf):
+        os.unlink(tf)
+    argv = ["sh", "-c", '"$@"; s=$?; times > %s; exit $s' % shlex.quote(tf),
+            "sh"] + make_argv(a, j)
     if var != "native":
         base, nf = split_variant(var)
         impl, rung = base.split("-")
@@ -236,7 +294,9 @@ def run_once(a, var, j, tmp, prompter):
         with open(sf) as f:
             stats = json.loads(f.read().splitlines()[-1])
     r = {"variant": var, "jobs": j, "wall_s": wall,
-         "cpu_s": ru.ru_utime + ru.ru_stime, "load1": load,
+         "cpu_s": read_times(tf) or ru.ru_utime + ru.ru_stime,
+         "rusage_cpu_s": ru.ru_utime + ru.ru_stime,
+         "load1": load,
          "busiest_thread_s": 0.0, "sandbox_cpu_s": 0.0,
          "peak_fds": 0, "saturated": 0.0,
          "questions": len(asked),
