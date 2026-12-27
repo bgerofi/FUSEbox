@@ -43,8 +43,15 @@
 #define TTL_NS 0
 
 /* Experimental kernel-cache options for measuring (FUSEBOX_FUSE, a comma
- * list: wb, rdplus, rdplus_always, cachedir, ttl=S, spin=US, spincap=N), read
- * once per run; none is on unless asked.  rootrw, for running tasks that
+ * list: wb, rdplus, rdplus_always, cachedir, ttl=S, spin=US, spincap=N,
+ * pin=CPUS, noasync, bg=N), read once per run; none is on unless asked.
+ * pin=0-3+8 puts the readers of the gates (not the execute-only one) one
+ * per CPU of the list, round robin; the command keeps the launcher's
+ * affinity.  noasync drops FUSE_ASYNC_READ (readahead then needs no
+ * background request); bg=N sets max_background (default 64).  noopen
+ * (experiment) answers OPEN with ENOSYS so the kernel sends no OPEN or
+ * RELEASE for files: READ and WRITE then open by path, with the policy
+ * check there instead of at open.  rootrw, for running tasks that
  * create entries in / (not a policy: those writes are not gated), leaves
  * the root mount writable in the view. */
 static struct {
@@ -52,7 +59,28 @@ static struct {
     uint64_t ttl;
     long spin_us;
     int spin_cap;
-} FOPT = { 0, 0, 0, 0, 0, 1, 0, 2 };
+    int npin;
+    int pin[1024];
+    int noasync, bg, noopen;
+} FOPT = { 0, 0, 0, 0, 0, 1, 0, 2, 0, { 0 }, 0, 0, 0 };
+
+/* "0-3+8" -> 0 1 2 3 8 */
+static void pin_parse(const char *s)
+{
+    while (*s && FOPT.npin < 1024) {
+        char *e;
+        long a = strtol(s, &e, 10), b = a;
+        if (e == s)
+            return;
+        if (*e == '-')
+            b = strtol(e + 1, &e, 10);
+        for (long c = a; c <= b && FOPT.npin < 1024; c++)
+            FOPT.pin[FOPT.npin++] = (int)c;
+        s = *e == '+' ? e + 1 : e;
+        if (*e != '+')
+            return;
+    }
+}
 
 static void fopt_parse(void)
 {
@@ -77,6 +105,14 @@ static void fopt_parse(void)
             FOPT.spin_us = strtol(t + 5, NULL, 10);
         else if (!strncmp(t, "spincap=", 8))
             FOPT.spin_cap = (int)strtol(t + 8, NULL, 10);
+        else if (!strncmp(t, "pin=", 4))
+            pin_parse(t + 4);
+        else if (!strcmp(t, "noasync"))
+            FOPT.noasync = 1;
+        else if (!strcmp(t, "noopen"))
+            FOPT.noopen = 1;
+        else if (!strncmp(t, "bg=", 3))
+            FOPT.bg = (int)strtol(t + 3, NULL, 10);
     }
     free(dup);
 }
@@ -800,9 +836,13 @@ static int op_init(gate *g, const struct fuse_in_header *h,
         if (FOPT.rdplus && !FOPT.rdplus_always)
             want |= FUSE_READDIRPLUS_AUTO;
     }
+    if (FOPT.noasync)
+        want &= ~(uint32_t)FUSE_ASYNC_READ;
+    if (FOPT.noopen && !g->exec)
+        want &= ~(uint32_t)FUSE_ATOMIC_O_TRUNC;
     o.flags = want & v[3];
-    o.max_background = 64;
-    o.congestion_threshold = 48;
+    o.max_background = FOPT.bg > 0 ? (uint16_t)FOPT.bg : 64;
+    o.congestion_threshold = FOPT.bg > 0 ? (uint16_t)(FOPT.bg * 3 / 4) : 48;
     o.max_write = MAX_WRITE;
     o.time_gran = 1;
     o.max_pages = MAX_PAGES_N;
@@ -1202,6 +1242,8 @@ static int op_open(gate *g, const struct fuse_in_header *h,
         __atomic_store_n(&g->srv->probe_active, 0, __ATOMIC_RELEASE);
         return EACCES;
     }
+    if (FOPT.noopen && !g->exec)
+        return ENOSYS;  /* the kernel stops sending OPEN and RELEASE */
     PATH(p, h->nodeid);
     int wr = (flags & 3) != O_RDONLY || (flags & O_TRUNC);
     int r = wr ? need_write(g, p) : need_read(g, p);
@@ -1262,7 +1304,12 @@ static int op_create(gate *g, const struct fuse_in_header *h,
     free(p);
     struct fuse_open_out o;
     memset(&o, 0, sizeof o);
-    o.fh = add_file(g, fd, 1);
+    if (FOPT.noopen) {
+        close(fd);
+        o.fh = 0;
+    } else {
+        o.fh = add_file(g, fd, 1);
+    }
     o.open_flags = OPEN_FLAGS;
     struct iovec v[2];
     v[0].iov_base = &e;
@@ -1292,11 +1339,26 @@ static int op_read(gate *g, const struct fuse_in_header *h,
     uint32_t size;
     if (io_in(b, n, &fh, &off, &size))
         return EIO;
-    ofile *f = file_of(g, fh);
-    if (!f)
-        return EBADF;
     size_t want = size > MAX_WRITE ? MAX_WRITE : size;
-    ssize_t r = pread(f->fd, T->obuf, want, (off_t)off);
+    ssize_t r;
+    if (fh == 0 && FOPT.noopen) {
+        PATH(p, h->nodeid);
+        int e = need_read(g, p);
+        if (e)
+            return e;
+        int fd = wb_open(p, O_RDONLY | O_CLOEXEC, 0);
+        if (fd < 0)
+            return OSERR;
+        r = pread(fd, T->obuf, want, (off_t)off);
+        e = errno;
+        close(fd);
+        errno = e;
+    } else {
+        ofile *f = file_of(g, fh);
+        if (!f)
+            return EBADF;
+        r = pread(f->fd, T->obuf, want, (off_t)off);
+    }
     if (r < 0)
         return OSERR;
     reply(g, h->unique, T->obuf, (size_t)r);
@@ -1310,12 +1372,29 @@ static int op_write(gate *g, const struct fuse_in_header *h,
     uint32_t size;
     if (io_in(b, n, &fh, &off, &size) || n < sizeof(struct fuse_write_in))
         return EIO;
-    ofile *f = file_of(g, fh);
-    if (!f)
-        return EBADF;
     size_t have = n - sizeof(struct fuse_write_in);
-    ssize_t r = pwrite(f->fd, b + sizeof(struct fuse_write_in),
-                       size < have ? size : have, (off_t)off);
+    const unsigned char *data = b + sizeof(struct fuse_write_in);
+    size_t len = size < have ? size : have;
+    ssize_t r;
+    if (fh == 0 && FOPT.noopen) {
+        PATH(p, h->nodeid);
+        int e = need_write(g, p);
+        if (e)
+            return e;
+        int fd = wb_open(p, O_WRONLY | O_CLOEXEC, 0);
+        if (fd < 0)
+            return OSERR;
+        wrote_fd(fd);
+        r = pwrite(fd, data, len, (off_t)off);
+        e = errno;
+        close(fd);
+        errno = e;
+    } else {
+        ofile *f = file_of(g, fh);
+        if (!f)
+            return EBADF;
+        r = pwrite(f->fd, data, len, (off_t)off);
+    }
     if (r < 0)
         return OSERR;
     struct fuse_write_out o;
@@ -2098,6 +2177,13 @@ static void start_gate(server *s, gate *g)
         if (pthread_create(&w->th, NULL, worker_main, w) == 0) {
             w->started = 1;
             up++;
+            if (FOPT.npin && !g->exec) {
+                static int next;
+                cpu_set_t cs;
+                CPU_ZERO(&cs);
+                CPU_SET(FOPT.pin[next++ % FOPT.npin], &cs);
+                pthread_setaffinity_np(w->th, sizeof cs, &cs);
+            }
         } else
             flog("%s: cannot start reader %d", g->root, k + 1);
     }

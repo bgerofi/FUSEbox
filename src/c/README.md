@@ -124,7 +124,13 @@ on each miss, down to a sixteenth, and at most spincap=N workers spin at
 once, default 2); rdplus and rdplus_always use READDIRPLUS, cachedir keeps
 directory listings cached, ttl=S sets the entry and attribute cache time
 (default 1 s), and wb turns on the kernel's writeback cache, which goes
-stale when files change outside the sandbox.  rootrw leaves the root mount
+stale when files change outside the sandbox.  pin=0-3+8 puts the gates'
+readers one per listed CPU (the command keeps its own affinity), noasync
+drops FUSE_ASYNC_READ and bg=N sets max_background (default 64); none
+helped a kernel build.  noopen answers OPEN with ENOSYS, so the kernel
+sends no OPEN or RELEASE and READ and WRITE open by path with the policy
+check there; it is an experiment only (a denial moves from open to the
+first read or write, and an open fd's state is lost).  rootrw leaves the root mount
 writable and ungated, only to let a measured task create entries in /
 (git-multibranch's /git, tesseract's /stdout.txt); it is not a policy.
 
