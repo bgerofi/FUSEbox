@@ -11,6 +11,7 @@
 #                   and tests/c/rootrw.sh (FUSEBOX_FUSE=rootrw)
 #                   and tests/c/idmap.sh (users in a root-run view; root
 #                   only, skipped otherwise)
+#                   and tests/c/writenative.sh (--write-native)
 #   make clean      remove build/
 # The Python package needs no build step; pip install . builds the wheel.
 CC ?= cc
@@ -53,6 +54,7 @@ test: $(B)/fusebox
 	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/background.sh
 	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/rootrw.sh
 	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/idmap.sh
+	FBX_C=$(CURDIR)/$(B)/fusebox sh tests/c/writenative.sh
 
 clean:
 	rm -rf $(B)

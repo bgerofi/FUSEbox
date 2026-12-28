@@ -159,6 +159,13 @@ static void sup_init(fbx_opts *o, broker *b)
             n--;
         sv_pushn(&SUP.fuse_exec, xasprintf("%.*s/", n, d));
     }
+    for (size_t i = 0; i < o->native_exec_dirs.n; i++) {
+        const char *d = o->native_exec_dirs.v[i];
+        int n = (int)strlen(d);
+        while (n > 0 && d[n - 1] == '/')
+            n--;
+        sv_pushn(&SUP.native_exec, xasprintf("%.*s/", n, d));
+    }
     for (size_t i = 0; i < o->exec_files.n; i++)
         sv_push(&SUP.exec_files, o->exec_files.v[i]);
     sc_register_files();

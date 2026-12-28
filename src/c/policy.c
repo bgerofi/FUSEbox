@@ -324,6 +324,7 @@ void policy_init(policy *p, const policy_opts *o)
     TREE_CANON(o->protect_read, K_READ, D_ASK)
     TREE_CANON(o->read_ok, K_READ, D_ALLOW)
     TREE_CANON(o->write, K_WRITE, D_ALLOW)
+    TREE_CANON(o->write_native, K_WRITE, D_ALLOW)
 #undef TREE_CANON
 #define EXACT_CANON(vec, kind, dec) \
     for (i = 0; i < (vec).n; i++) { \

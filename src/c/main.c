@@ -69,6 +69,8 @@ static const char EXEC_OPTS[] =
     "  --config FILE  --save-config  --write DIR  --protect-write PATH\n"
     "  --secret PATH  --protect-read PATH  --read-ok PATH  --connect ADDR\n"
     "  --gate DIR  --policy FILE  --rules-b64 B64  --ask MODE\n"
+    "  --write-native DIR (fuse rung: DIR writable natively, no gate, even "
+    "inside a\n  gated tree; fresh programs there still ask)\n"
     "  --deny-exec PROG  --ask-exec PROG (the fuse rung also keeps PROG "
     "from being\n"
     "  read or copied)\n"
@@ -175,6 +177,8 @@ void fbx_parse_exec(fbx_opts *o, int argc, char **argv, const char *p,
             o->save_config = 1;
         else if (opt_val(argc, argv, &i, "--write", &v))
             sv_push(&o->write, v);
+        else if (opt_val(argc, argv, &i, "--write-native", &v))
+            sv_push(&o->write_native, v);
         else if (opt_val(argc, argv, &i, "--protect-write", &v))
             sv_push(&o->protect_write, v);
         else if (opt_val(argc, argv, &i, "--secret", &v))

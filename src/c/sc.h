@@ -80,6 +80,7 @@ typedef struct sc_sup {
     /* R1: what FUSE serves, it decides to run on the kernel's own open
      * of the file (fuse_exec: each gated tree with a trailing "/") */
     strvec fuse_exec, exec_files;
+    strvec native_exec;   /* native dirs (with "/"), even inside a gate */
     dev_t ttys[64];
     int nttys;
     int (*kernel_ok)(const char *t, int entry);

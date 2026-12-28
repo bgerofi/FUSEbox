@@ -104,6 +104,7 @@ broker *make_broker(fbx_opts *o)
         }
     }
     po.write = o->write;
+    po.write_native = o->write_native;
     po.protect_read = o->protect_read;
     po.read_ok = o->read_ok;
     po.connect = o->connect;

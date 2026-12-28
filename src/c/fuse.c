@@ -2705,11 +2705,67 @@ static void read_gates(const strvec *paths, const strvec *fuse,
     }
 }
 
-static void r1_view(fbx_opts *opts, view *o)
+/* The --write-native dirs, canonical, outermost only.  -1 when one cannot
+ * be native: not a writable directory, holding HOME or a --gate root
+ * (their rc-file and handoff checks need the gate), or in or around a
+ * protected or secret path, which nothing could enforce there. */
+static int write_natives(fbx_opts *opts, strvec *out)
 {
-    strvec want = {0}, uniq = {0}, scratch = {0}, fuse = {0}, ro = {0};
+    strvec all = {0}, keep = {0};
+    int bad = 0;
+    for (size_t i = 0; i < opts->write_native.n; i++) {
+        char *d = canon(opts->write_native.v[i]);
+        if (!bad && (!strcmp(d, "/") || !is_dir(d) || access(d, W_OK))) {
+            fbx_warn("--write-native %s: not a writable directory",
+                     opts->write_native.v[i]);
+            bad = 1;
+        }
+        sv_pushn(&all, d);
+    }
+    if (all.n > 1)
+        qsort(all.v, all.n, sizeof *all.v, cmp_len);
+    for (size_t i = 0; i < all.n; i++)
+        if (!under_any(all.v[i], out))
+            sv_push(out, all.v[i]);
+    sv_free(&all);
+    sv_push(&keep, HOME);
+    for (size_t i = 0; i < opts->gate.n; i++)
+        sv_pushn(&keep, canon(opts->gate.v[i]));
+    for (size_t i = 0; !bad && i < keep.n; i++)
+        if (under_any(keep.v[i], out)) {
+            fbx_warn("--write-native: %s would lose its gate", keep.v[i]);
+            bad = 1;
+        }
+    sv_free(&keep);
+    for (size_t i = 0; i < opts->protect_write.n; i++)
+        sv_pushn(&keep, canon(opts->protect_write.v[i]));
+    for (size_t i = 0; i < opts->protect_read.n; i++)
+        sv_pushn(&keep, canon(opts->protect_read.v[i]));
+    for (size_t i = 0; i < opts->secret.n; i++)
+        sv_pushn(&keep, expand_secret(opts->secret.v[i]));
+    for (size_t i = 0; !bad && i < keep.n; i++)
+        for (size_t j = 0; !bad && j < out->n; j++)
+            if (under(keep.v[i], out->v[j]) || under(out->v[j], keep.v[i])) {
+                fbx_warn("--write-native %s: protected path %s %s it",
+                         out->v[j], keep.v[i],
+                         under(keep.v[i], out->v[j]) ? "lies in" : "holds");
+                bad = 1;
+            }
+    sv_free(&keep);
+    return bad ? -1 : 0;
+}
+
+static int r1_view(fbx_opts *opts, view *o)
+{
+    strvec want = {0}, uniq = {0}, scratch = {0}, fuse = {0}, ro = {0},
+           wn = {0};
     char cwd[PATH_MAX];
+    int ret = 0;
     memset(o, 0, sizeof *o);
+    if (write_natives(opts, &wn) < 0) {
+        sv_free(&wn);
+        return -1;
+    }
     sv_push(&want, HOME);
     if (getcwd(cwd, sizeof cwd))
         sv_pushn(&want, canon(cwd));
@@ -2731,7 +2787,8 @@ static void r1_view(fbx_opts *opts, view *o)
         const char *p = uniq.v[i];
         if (!strcmp(p, "/") || !is_dir(p) || access(p, W_OK) != 0)
             continue;
-        if (under_any(p, &fuse) || under_any(p, &scratch))
+        if (under_any(p, &fuse) || under_any(p, &scratch) ||
+            under_any(p, &wn))
             continue;
         sv_push(&fuse, p);
     }
@@ -2755,6 +2812,15 @@ static void r1_view(fbx_opts *opts, view *o)
     for (size_t i = 0; i < scratch.n; i++)
         if (!under_any(scratch.v[i], &fuse))
             sv_push(&o->natives, scratch.v[i]);
+    /* Moved onto the view after the gates are up, so one inside a gate
+     * covers that part of it with the host's own directory. */
+    for (size_t i = 0; i < wn.n; i++)
+        if (!under_any(wn.v[i], &scratch))
+            sv_push(&o->natives, wn.v[i]);
+    if (o->natives.n > 16) {
+        fbx_warn("R1: at most 16 native directories");
+        ret = -1;
+    }
     o->quiet = !opts->verbose;
     o->ro = 1;
     sv_free(&want);
@@ -2762,6 +2828,8 @@ static void r1_view(fbx_opts *opts, view *o)
     sv_free(&scratch);
     sv_free(&fuse);
     sv_free(&ro);
+    sv_free(&wn);
+    return ret;
 }
 
 /* "fuse" when every protected path lies in the view's gates, so they can
@@ -3543,7 +3611,22 @@ static r1run *r1_start(fbx_opts *opts, broker *b, int ctl, const char *mask,
                        int extra)
 {
     view *o = xcalloc(1, sizeof *o);
-    r1_view(opts, o);
+    if (r1_view(opts, o) < 0)
+        return NULL;
+    for (size_t i = 0; i < opts->write_native.n; i++) {
+        char *d = canon(opts->write_native.v[i]);
+        char *x = xasprintf("%s/x", d);
+        int bad = policy_handoff(b->pol, d) || policy_handoff(b->pol, x) ||
+                  policy_protected(b->pol, d) ||
+                  policy_protected(b->pol, x);
+        if (bad)
+            fbx_warn("--write-native %s: protected or handed-off files "
+                     "live there; it keeps its gate", d);
+        free(x);
+        free(d);
+        if (bad)
+            return NULL;
+    }
     if (!o->fuse.n) {
         fbx_warn("R1: no writable directory to gate; nothing ran");
         return NULL;
@@ -3599,6 +3682,8 @@ static r1run *r1_start(fbx_opts *opts, broker *b, int ctl, const char *mask,
     o->exec_probe = make_probe_name();
     for (size_t i = 0; i < o->fuse.n; i++)
         sv_push(&opts->fuse_exec_dirs, o->fuse.v[i]);
+    for (size_t i = 0; i < o->natives.n; i++)
+        sv_push(&opts->native_exec_dirs, o->natives.v[i]);
     for (size_t i = 0; i < o->exec_files.n; i++)
         sv_push(&opts->exec_files, o->exec_files.v[i]);
     if (o->exec_files.n && !o->quiet) {

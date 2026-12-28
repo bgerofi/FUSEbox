@@ -530,11 +530,15 @@ static int exec_kernel_fails(int e)
 }
 
 /* R1: what FUSE serves, it decides to run on the kernel's own open of the
- * file, which no path trick can race; asking here too would ask twice. */
+ * file, which no path trick can race; asking here too would ask twice.
+ * A native dir mounted inside a gate is not served: the trap decides. */
 static int fuse_decides(const char *t)
 {
     if (sv_has(&SUP.exec_files, t))
         return 1;
+    for (size_t i = 0; i < SUP.native_exec.n; i++)
+        if (!strncmp(t, SUP.native_exec.v[i], strlen(SUP.native_exec.v[i])))
+            return 0;
     for (size_t i = 0; i < SUP.fuse_exec.n; i++)
         if (!strncmp(t, SUP.fuse_exec.v[i], strlen(SUP.fuse_exec.v[i])))
             return 1;

@@ -180,6 +180,11 @@ Common options and subcommands:
   (default `fuse`, or `auto` to pick the strongest supported on this host; can
   also be set in `--config`).
 - `--write PATH` / `--protect-read PATH` / `--read-ok PATH` - extra path rules.
+- `--write-native DIR` - (fuse rung) make DIR writable directly on the host's
+  file system, with no FUSE gate, even inside a gated tree such as `~` (e.g. a
+  build directory). Programs created there during the run still ask before
+  they run. Refused when DIR holds `~` or a `--gate` root, contains or lies in
+  a secret or protected path, or holds handed-off files (e.g. `.git/hooks`).
 - `--secret PATH` / `--protect-write PATH` - mark extra secret paths (relative
   to `~` or absolute, e.g. `.myagent`) that require approval and cannot be
   permanently granted, or paths that are always write-denied.

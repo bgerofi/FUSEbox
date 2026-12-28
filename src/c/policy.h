@@ -39,6 +39,7 @@ typedef struct policy {
 
 typedef struct policy_opts {
     strvec write, protect_read, read_ok, connect, protect_write;
+    strvec write_native;
     strvec extra_secrets;
     strvec deny_exec, ask_exec;      /* exact exec rules: deny, ask */
     int read_default, write_default, exec_default, connect_default;

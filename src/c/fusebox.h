@@ -18,6 +18,9 @@ typedef struct fbx_opts {
     const char *config;
     int save_config;
     strvec write, protect_write, secret, protect_read, read_ok, connect;
+    /* --write-native: writable natively, no gate, even inside a gated
+     * tree; only the exec trap still sees fresh programs there */
+    strvec write_native;
     strvec deny_exec, ask_exec;  /* exact exec rules: deny, ask */
     strvec gate;                 /* extra gated write roots (rules) */
     const char *policy, *rules_b64, *ask, *log, *sockets;
@@ -42,8 +45,9 @@ typedef struct fbx_opts {
     int (*kernel_ok)(const char *t, int entry);
     double fresh_since;          /* < 0: unset */
     /* R1: the programs served execute-only (policy_exec_only) and the
-     * gated trees; FUSE decides their execs, so the trap skips them. */
-    strvec exec_files, fuse_exec_dirs;
+     * gated trees; FUSE decides their execs, so the trap skips them --
+     * except under the native dirs, which FUSE never sees. */
+    strvec exec_files, fuse_exec_dirs, native_exec_dirs;
     char **cmd;
     int ncmd;
 } fbx_opts;
