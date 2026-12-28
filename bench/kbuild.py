@@ -242,6 +242,49 @@ def read_times(path):
     return sum(60 * int(m) + float(s) for m, s in v) if len(v) == 2 else None
 
 
+def reap_orphans(limit=30.0):
+    """Wait for the descendants the sandbox left behind (its FUSE server
+    may outlive it): as a child subreaper this process inherits them, and
+    only a reaped process's I/O counters reach /proc/self/io."""
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            time.sleep(0.05)
+
+
+def proc_io():
+    """This process's I/O counters, reaped children included: the kernel
+    adds a waited-for child's counters to its parent's, so the difference
+    around a build is the build's (and its sandbox's) own disk traffic,
+    whatever else runs on a shared machine."""
+    d = {}
+    try:
+        with open("/proc/self/io") as f:
+            for ln in f:
+                k, v = ln.split(":")
+                d[k] = int(v)
+    except (OSError, ValueError):
+        pass
+    return d
+
+
+def dev_stat(path):
+    """Sectors read and written and ms busy of the device holding path,
+    everyone's I/O, to tell a build's own traffic from the machine's."""
+    st = os.stat(path)
+    try:
+        with open("/sys/dev/block/%d:%d/stat" % (
+                os.major(st.st_dev), os.minor(st.st_dev))) as f:
+            v = [int(x) for x in f.read().split()]
+        return v[2], v[6], v[9]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def make_argv(a, j):
     return (["make", "-s", "-C", a.src, "O=" + a.out, "-j%d" % j]
             + a.target)
@@ -263,7 +306,8 @@ def run_once(a, var, j, tmp, prompter):
         base, nf = split_variant(var)
         impl, rung = base.split("-")
         argv = ({"c": bench.C, "py": bench.PY}[impl]
-                + ["exec", "--rung", rung, "--write", a.out,
+                + ["exec", "--rung", rung,
+                   "--write-native" if a.out_native else "--write", a.out,
                    "--ask", "unix:" + prompter.path, "--stats", sf,
                    "--threads", str(a.t)]
                 + (["-v"] if a.verbose else [])
@@ -274,13 +318,18 @@ def run_once(a, var, j, tmp, prompter):
         print("$ " + " ".join(argv), flush=True)
     env = dict(os.environ, LVSB_LABEL="kbuild/%s/j%d" % (var, j),
                PYTHONPATH=os.path.join(bench.TOP, "src", "python"))
+    if a.before:
+        subprocess.run(a.before, shell=True, check=True)
     load = os.getloadavg()[0]
     prompter.take()
+    io0, dev0 = proc_io(), dev_stat(a.src)
     t0 = time.monotonic()
     p = subprocess.Popen(argv, cwd=a.out, env=env)
     smp = Sampler(p.pid) if var != "native" else None
     _, status, ru = os.wait4(p.pid, 0)
     wall = time.monotonic() - t0
+    reap_orphans()
+    io1, dev1 = proc_io(), dev_stat(a.src)
     p.returncode = os.waitstatus_to_exitcode(status)
     smp_r = smp.stop() if smp else {}
     asked = prompter.take()
@@ -294,6 +343,7 @@ def run_once(a, var, j, tmp, prompter):
         with open(sf) as f:
             stats = json.loads(f.read().splitlines()[-1])
     r = {"variant": var, "jobs": j, "wall_s": wall,
+         "out_mode": "native" if a.out_native else "gated",
          "cpu_s": read_times(tf) or ru.ru_utime + ru.ru_stime,
          "rusage_cpu_s": ru.ru_utime + ru.ru_stime,
          "load1": load,
@@ -305,6 +355,15 @@ def run_once(a, var, j, tmp, prompter):
          "notifications": stats.get("notifications"),
          "handler_s": stats.get("handler_s"),
          "denied": stats.get("denied")}
+    if io0 and io1:
+        d = {k: io1[k] - io0.get(k, 0) for k in io1}
+        r["io_read_mib"] = d.get("read_bytes", 0) / 2.0 ** 20
+        r["io_write_mib"] = (d.get("write_bytes", 0)
+                             - d.get("cancelled_write_bytes", 0)) / 2.0 ** 20
+    if dev0 and dev1:
+        r["dev_read_mib"] = (dev1[0] - dev0[0]) / 2048.0
+        r["dev_write_mib"] = (dev1[1] - dev0[1]) / 2048.0
+        r["dev_busy_s"] = (dev1[2] - dev0[2]) / 1000.0
     r.update(smp_r)
     return r
 
@@ -312,6 +371,12 @@ def run_once(a, var, j, tmp, prompter):
 def show_run(r):
     s = ("%-10s -j%-3d %7.1f s wall, %7.0f s cpu, load %5.1f"
          % (r["variant"], r["jobs"], r["wall_s"], r["cpu_s"], r["load1"]))
+    if "io_read_mib" in r:
+        s += ", disk read %.0f MiB, written %.0f MiB" % (
+            r["io_read_mib"], r["io_write_mib"])
+    if "dev_busy_s" in r:
+        s += " (whole device: %.0f / %.0f MiB, busy %.1f s)" % (
+            r["dev_read_mib"], r["dev_write_mib"], r["dev_busy_s"])
     if r["variant"] != "native":
         s += (", busiest sandbox thread %3.0f%% (%.1f s; 90%%+ busy in"
               " %.0f%% of the run), sandbox %.1f s cpu, %d fds at most,"
@@ -373,8 +438,15 @@ def main():
     ap.add_argument("--target", action="append", default=[],
                     help="make target (default: make's own)")
     ap.add_argument("-o", help="append one JSON line per run here")
+    ap.add_argument("--before", metavar="CMD",
+                    help="shell command run before every build, untimed"
+                    " (a cold page cache: 'sync; echo 3 | sudo tee"
+                    " /proc/sys/vm/drop_caches')")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="pass -v to the sandboxes (their own summary)")
+    ap.add_argument("--out-native", action="store_true",
+                    help="give the sandboxes the build dir as --write-native"
+                    " (written natively, no gate) instead of --write")
     a = ap.parse_args()
     a.src = os.path.abspath(a.src)
     a.out = os.path.abspath(a.out or os.path.join(
@@ -392,6 +464,11 @@ def main():
     if a.runs < 1 or not a.jobs or min(a.jobs) < 1:
         ap.error("--runs and --jobs must be positive")
     a.shown = set()
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)
+    except (OSError, AttributeError):
+        pass
     tmp = tempfile.mkdtemp(prefix="fbx-kbuild-")
     try:
         prompter = AutoPrompter(os.path.join(tmp, "ask.sock"))
